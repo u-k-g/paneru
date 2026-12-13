@@ -426,13 +426,29 @@ impl WindowManagerApi for WindowManagerOS {
         spaces: &[WorkspaceId],
         config: &Config,
     ) -> Result<(Vec<Window>, Vec<WinID>)> {
-        let global_window_list = existing_application_window_list(self.main_cid, app, spaces)?;
+        let found_windows = app.window_list(config);
+        let global_window_list = match existing_application_window_list(self.main_cid, app, spaces)
+        {
+            Ok(windows) => windows,
+            Err(err) if !found_windows.is_empty() => {
+                warn!("SkyLight window query failed for {app}: {err}; using AX windows");
+                return Ok((found_windows, vec![]));
+            }
+            Err(err) => return Err(err),
+        };
         if global_window_list.is_empty() {
-            return Err(Error::InvalidInput(format!("No windows found for {app}")));
+            if found_windows.is_empty() {
+                return Err(Error::InvalidInput(format!("No windows found for {app}")));
+            }
+
+            warn!(
+                "{app} has no SkyLight windows, falling back to {} AX windows",
+                found_windows.len()
+            );
+            return Ok((found_windows, vec![]));
         }
         debug!("{app} has global windows: {global_window_list:?}");
 
-        let found_windows = app.window_list(config);
         if found_windows.len() == global_window_list.len() {
             debug!("All windows for {:?} are now resolved", app.psn());
             return Ok((found_windows, vec![]));

@@ -286,7 +286,6 @@ pub(crate) fn add_existing_application(
         .into_iter()
         .map(LayoutStrip::id)
         .collect::<Vec<_>>();
-    let thread_pool = AsyncComputeTaskPool::get();
 
     for (mut app, entity) in fresh_apps {
         let mut offscreen_windows = vec![];
@@ -308,6 +307,7 @@ pub(crate) fn add_existing_application(
         }
 
         if !offscreen_windows.is_empty() {
+            let thread_pool = AsyncComputeTaskPool::get();
             let pid = app.pid();
             let bundle_id = app.bundle_id();
             let config = config.clone();
@@ -1269,6 +1269,9 @@ pub(crate) fn gather_initial_processes(
     receiver: Option<NonSendMut<Receiver<Event>>>,
     existing_config: Option<Res<Config>>,
     mut displays: Query<&mut Display>,
+    // `None` in the startup unit tests, which do not register the event
+    // stream: dropping events there matches the pre-deferral behavior.
+    mut deferred_events: Option<MessageWriter<Event>>,
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -1294,9 +1297,13 @@ pub(crate) fn gather_initial_processes(
                 exiting = true;
                 break;
             }
-            Ok(Event::ApplicationLaunched { psn, observer }) => {
+            Ok(Event::ApplicationLaunched {
+                psn,
+                pid_hint,
+                observer,
+            }) => {
                 if !exiting {
-                    let process: BProcess = Process::new(&psn, observer.clone()).into();
+                    let process: BProcess = Process::new(&psn, observer.clone(), pid_hint).into();
                     if process.pid() != 0 {
                         initial_processes.push(process);
                     } else {
@@ -1307,7 +1314,15 @@ pub(crate) fn gather_initial_processes(
             Ok(Event::InitialConfig(config)) => {
                 toml_config = Some(config);
             }
-            Ok(event) => warn!("Stray event during initial process gathering: {event:?}"),
+            // The reader is already serving IPC while this synchronous startup
+            // scan drains the same channel. Preserve queries, subscriptions and
+            // ordinary OS events for the first PreUpdate instead of dropping a
+            // client handshake and leaving it blocked forever.
+            Ok(event) => {
+                if let Some(deferred_events) = deferred_events.as_mut() {
+                    deferred_events.write(event);
+                }
+            }
         }
     }
 
@@ -2500,6 +2515,7 @@ mod tests {
         sender.send(Event::ProcessesLoaded).expect("send loaded");
 
         let mut app = App::new();
+        app.add_message::<Event>();
         app.insert_resource(lua_config);
         app.insert_non_send(receiver);
         app.add_systems(Update, gather_initial_processes);

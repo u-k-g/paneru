@@ -7,8 +7,8 @@ use bevy::ecs::query::{Has, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::SystemCondition as _;
-use bevy::ecs::system::{Commands, Local, Populated, Query, Res, ResMut, Single};
-use bevy::math::IRect;
+use bevy::ecs::system::{Commands, Local, Populated, Query, Res, ResMut, Single, SystemParam};
+use bevy::math::{IRect, IVec2};
 use bevy::time::Time;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ use crate::ecs::params::{ActiveDisplay, Windows};
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
     ActiveWorkspaceMarker, ManualStripOffset, MissionControlActive, Position, PreUpdateSet,
-    RepositionMarker, Scrolling, SendMessageTrigger, UpdateSet,
+    RepositionMarker, Scrolling, SendMessageTrigger, SpawnCommandsExt, UpdateSet,
 };
 use bevy::ecs::schedule::common_conditions::on_message;
 
@@ -209,6 +209,10 @@ mod paging_tests {
     }
 }
 
+// Keep snap intent longer than the general scroll timeout so a brief pause in
+// gesture samples cannot strand the strip before macOS reports finger-up.
+const SNAP_GESTURE_TIMEOUT: Duration = Duration::from_millis(150);
+
 /// Upper bound on the timestep used to *advance* the strip.
 ///
 /// `Time::<Virtual>` is deliberately given a 10s `max_delta` (see [`crate::ecs`])
@@ -290,6 +294,7 @@ impl Plugin for ScrollEventsPlugin {
                     apply_snap_force,
                     scrolling_integrator,
                     apply_scrolling_constraints,
+                    snap_trackpad_swipe,
                     swiping_timeout,
                 )
                     .chain(),
@@ -371,21 +376,39 @@ fn paging_gesture(
     }
 }
 
+#[derive(SystemParam)]
+struct SwipeGestureParams<'w, 's> {
+    active_display: ActiveDisplay<'w, 's>,
+    active_workspace: Single<
+        'w,
+        's,
+        (Entity, &'static Position, Option<&'static mut Scrolling>),
+        With<ActiveWorkspaceMarker>,
+    >,
+    windows: Windows<'w, 's>,
+    time: Res<'w, Time>,
+    config: Res<'w, Config>,
+}
+
+#[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
 #[instrument(level = Level::TRACE, skip_all)]
 fn swipe_gesture(
     mut messages: MessageReader<InputEvent>,
-    active_display: ActiveDisplay,
-    mut active_workspace: Single<
-        (Entity, &Position, Option<&mut Scrolling>),
-        With<ActiveWorkspaceMarker>,
-    >,
-    time: Res<Time>,
-    config: Res<Config>,
+    params: SwipeGestureParams,
     mut commands: Commands,
 ) {
+    let SwipeGestureParams {
+        active_display,
+        mut active_workspace,
+        windows,
+        time,
+        config,
+    } = params;
     let swipe_sensitivity = config.swipe_sensitivity();
     let mut total_delta = 0.0;
     let mut velocity_samples = VelocitySamples::default();
+
+    let mut gesture_fingers = None;
     let mut touchpad_down = false;
     let mut touchpad_up = false;
     let mut has_scroll_event = false;
@@ -426,6 +449,7 @@ fn swipe_gesture(
                 velocity_samples.add(*delta, *elapsed_secs);
                 has_scroll_event = true;
                 has_gesture_event = true;
+                gesture_fingers = Some(*fingers);
             }
             _ => (),
         }
@@ -436,6 +460,7 @@ fn swipe_gesture(
     }
 
     let (entity, position, scrolling) = &mut *active_workspace;
+    let focused_at_start = windows.focused().map(|(_, entity)| entity);
 
     // The user is driving the strip by hand now, so an earlier deliberate
     // placement (center, snap) no longer describes where they want it.
@@ -452,6 +477,8 @@ fn swipe_gesture(
             scrolling.velocity = 0.0;
         }
         scrolling.is_user_swiping = true;
+        scrolling.fingers_count = None;
+        scrolling.started_focused = focused_at_start;
         scrolling.last_event = time.elapsed();
     }
 
@@ -483,27 +510,205 @@ fn swipe_gesture(
                 0.0
             };
             scrolling.is_user_swiping = true;
+            if has_gesture_event {
+                scrolling.fingers_count = gesture_fingers;
+            }
             scrolling.last_event = time.elapsed();
             scrolling.rubber_band = has_gesture_event;
             scrolling.position +=
                 total_delta * viewport_width * direction_modifier * swipe_sensitivity;
         } else if let Ok(mut entity_commands) = commands.get_entity(*entity) {
+            let resulting_position = f64::from(position.0.x)
+                + total_delta * viewport_width * direction_modifier * swipe_sensitivity;
             entity_commands.try_insert(Scrolling {
                 velocity: new_velocity,
-                position: f64::from(position.0.x)
-                    + total_delta * viewport_width * direction_modifier * swipe_sensitivity,
+                position: resulting_position,
                 is_user_swiping: !touchpad_up,
+                fingers_count: gesture_fingers,
+                started_focused: focused_at_start,
                 last_event: time.elapsed(),
                 rubber_band: has_gesture_event,
                 ends: None,
             });
         }
     }
-    if touchpad_up && let Some(scrolling) = scrolling.as_mut() {
+    if touchpad_up
+        && let Some(scrolling) = scrolling.as_mut()
+        && !is_snap_gesture(scrolling, &config)
+    {
         scrolling.release(time.elapsed());
+        scrolling.fingers_count = None;
+        scrolling.started_focused = None;
     }
 }
 
+fn is_snap_gesture(scrolling: &Scrolling, config: &Config) -> bool {
+    config.snap_to_window()
+        && config
+            .swipe_gesture_fingers()
+            .is_some_and(|fingers| scrolling.fingers_count == Some(fingers))
+}
+
+#[allow(clippy::needless_pass_by_value)]
+#[instrument(level = Level::TRACE, skip_all)]
+fn snap_trackpad_swipe(
+    mut messages: MessageReader<InputEvent>,
+    active_workspace: Single<
+        (Entity, &LayoutStrip, &Position, &mut Scrolling),
+        With<ActiveWorkspaceMarker>,
+    >,
+    active_display: ActiveDisplay,
+    windows: Windows,
+    config: Res<Config>,
+    time: Res<Time>,
+    mut commands: Commands,
+) {
+    if !config.snap_to_window() {
+        return;
+    }
+
+    let (strip_entity, strip, position, mut scrolling) = active_workspace.into_inner();
+    if !is_snap_gesture(&scrolling, &config) {
+        return;
+    }
+
+    let released = messages
+        .read()
+        .any(|InputEvent(event)| matches!(event, Event::TouchpadUp));
+    if !released && time.elapsed().abs_diff(scrolling.last_event) <= SNAP_GESTURE_TIMEOUT {
+        return;
+    }
+
+    let viewport = active_display.actual_bounds(&config);
+    let preferred = swipe_release_target(
+        strip,
+        position.0,
+        scrolling.velocity,
+        scrolling.started_focused,
+        &viewport,
+        &windows,
+        &config,
+    );
+    let target = preferred
+        .and_then(|entity| {
+            centered_strip_position(entity, strip, position.0, &viewport, &windows, &config)
+                .map(|position| (entity, position))
+        })
+        .or_else(|| {
+            let entity = nearest_window(strip, position.0, &viewport, &windows)?;
+            centered_strip_position(entity, strip, position.0, &viewport, &windows, &config)
+                .map(|position| (entity, position))
+        });
+
+    if let Some((entity, target)) = target {
+        scrolling.position = f64::from(target.x);
+        commands.snap_entity_position(strip_entity, target);
+        // Use the same raised native-focus path as keyboard focus movement
+        // (Alt-H/Alt-L). This invokes the AX focus call even when the ECS
+        // FocusedMarker already happens to be on the snapped window.
+        commands.focus_entity(entity, true);
+    }
+    scrolling.velocity = 0.0;
+    scrolling.is_user_swiping = false;
+    scrolling.fingers_count = None;
+    scrolling.started_focused = None;
+    if let Ok(mut entity_commands) = commands.get_entity(strip_entity) {
+        entity_commands.try_remove::<Scrolling>();
+    }
+}
+
+fn swipe_release_target(
+    strip: &LayoutStrip,
+    strip_position: IVec2,
+    velocity: f64,
+    started_focused: Option<Entity>,
+    viewport: &IRect,
+    windows: &Windows,
+    config: &Config,
+) -> Option<Entity> {
+    const MOMENTUM_SECONDS: f64 = 0.20;
+    const FLING_VELOCITY_THRESHOLD: f64 = 2.2;
+
+    let nearest = nearest_window(strip, strip_position, viewport, windows)?;
+    if velocity.abs() < FLING_VELOCITY_THRESHOLD {
+        return Some(nearest);
+    }
+
+    let Some(started_focused) = started_focused.filter(|entity| strip.contains(*entity)) else {
+        return Some(nearest);
+    };
+
+    let direction_modifier = match config.swipe_gesture_direction() {
+        SwipeGestureDirection::Natural => -1.0,
+        SwipeGestureDirection::Reversed => 1.0,
+    };
+    let projected_x = f64::from(strip_position.x)
+        + velocity * f64::from(viewport.width()) * direction_modifier * MOMENTUM_SECONDS;
+    let projected_position = IVec2::new(round_px(projected_x), strip_position.y);
+
+    let projected = nearest_window(strip, projected_position, viewport, windows)?;
+    let start_index = strip.index_of(started_focused).ok()?;
+    let projected_index = strip.index_of(projected).ok()?;
+    let target = match projected_index.cmp(&start_index) {
+        std::cmp::Ordering::Less => strip
+            .left_neighbour(started_focused)
+            .unwrap_or(started_focused),
+        std::cmp::Ordering::Equal => started_focused,
+        std::cmp::Ordering::Greater => strip
+            .right_neighbour(started_focused)
+            .unwrap_or(started_focused),
+    };
+
+    Some(target)
+}
+
+fn centered_strip_position(
+    entity: Entity,
+    strip: &LayoutStrip,
+    current_position: IVec2,
+    viewport: &IRect,
+    windows: &Windows,
+    config: &Config,
+) -> Option<IVec2> {
+    let layout = windows.layout_position(entity)?;
+    let frame = windows.moving_frame(entity)?;
+    let target_x = viewport.center().x - (layout.0.x + frame.width() / 2);
+    let get_window_frame = |entity| windows.moving_frame(entity);
+    let clamped_x = strip_ends(strip, windows, &get_window_frame, viewport, config)
+        // Transient layout changes can make the full-strip clamp unavailable. The
+        // selected window still has valid geometry, so center it instead of leaving
+        // the strip at the arbitrary release position.
+        .map_or(target_x, |(min, max)| {
+            target_x.clamp(min.min(max), max.max(min))
+        });
+
+    Some(IVec2::new(clamped_x, current_position.y))
+}
+
+fn nearest_window(
+    strip: &LayoutStrip,
+    strip_position: IVec2,
+    viewport: &IRect,
+    windows: &Windows,
+) -> Option<Entity> {
+    let viewport_center = viewport.center().x;
+    strip
+        .all_columns()
+        .into_iter()
+        .filter_map(|entity| {
+            let layout = windows.layout_position(entity)?;
+            let frame = windows.moving_frame(entity)?;
+            let center = layout.0.x + strip_position.x + frame.width() / 2;
+            Some((
+                entity,
+                i64::from(center).abs_diff(i64::from(viewport_center)),
+            ))
+        })
+        .min_by_key(|(_, distance)| *distance)
+        .map(|(entity, _)| entity)
+}
+
+#[allow(clippy::needless_pass_by_value)]
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn swiping_timeout(
     strips: Populated<(Entity, &Scrolling), With<LayoutStrip>>,
@@ -519,6 +724,9 @@ pub(super) fn swiping_timeout(
     for (entity, scroll) in strips {
         let since_last_event = time.elapsed().abs_diff(scroll.last_event);
         if since_last_event > FINGER_LIFT_THRESHOLD {
+            if is_snap_gesture(scroll, &config) {
+                continue;
+            }
             if scroll.is_user_swiping {
                 // Stationary fingers may send no displacement. Keep the
                 // stretch until lift, with a fallback for a lost phase event.
@@ -1041,6 +1249,8 @@ mod rubber_band_tests {
                     position: 150.0,
                     velocity: 0.0,
                     is_user_swiping: true,
+                    fingers_count: None,
+                    started_focused: None,
                     last_event: Duration::ZERO,
                     rubber_band: true,
                     ends: Some((-400.0, 0.0)),

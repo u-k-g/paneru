@@ -16,6 +16,7 @@ use bevy::time::{Time, Timer, TimerMode};
 use notify::event::{DataChange, MetadataKind, ModifyKind};
 use notify::{EventKind, Watcher};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::time::Duration;
 use tracing::{Level, debug, error, info, instrument, trace, warn};
 
@@ -625,47 +626,32 @@ fn process_ready_timeout(name: &str, commands: &mut Commands) -> Timeout {
 /// * `commands` - Bevy commands to spawn or despawn entities.
 pub(super) fn application_event_trigger(
     mut messages: MessageReader<Event>,
-    processes: Query<(&BProcess, Entity)>,
+    processes: Query<(&BProcess, Entity, Has<Children>)>,
     mut commands: Commands,
 ) {
     let find_process = |psn| {
         processes
             .iter()
-            .find(|(BProcess(process), _)| process.psn() == psn)
+            .find(|(BProcess(process), _, _)| process.psn() == psn)
     };
+    let mut launches = HashMap::new();
 
     for event in messages.read() {
         match &event {
-            Event::ApplicationLaunched { psn, observer } => {
-                if let Some((BProcess(process), entity)) = find_process(*psn) {
-                    // Readiness KVO uses the same message as the initial launch.
-                    // Re-arm an existing process instead of ignoring that signal.
-                    let timeout = process_ready_timeout(process.name(), &mut commands);
-                    if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                        entity_commands.try_insert((
-                            FreshMarker,
-                            crate::ecs::systems::PendingWindowRecovery::default(),
-                            timeout,
-                        ));
-                    }
-                    continue;
+            Event::ApplicationLaunched {
+                psn,
+                pid_hint,
+                observer,
+            } => {
+                let launch = launches
+                    .entry(*psn)
+                    .or_insert_with(|| (observer.clone(), *pid_hint));
+                if pid_hint.is_some() {
+                    launch.1 = *pid_hint;
                 }
-                let process: BProcess = Process::new(psn, observer.clone()).into();
-                if process.pid() == 0 {
-                    debug!("Skipping process with PID 0 (likely kernel_task).");
-                    continue;
-                }
-                let timeout = process_ready_timeout(process.name(), &mut commands);
-                commands.spawn((
-                    FreshMarker,
-                    crate::ecs::systems::PendingWindowRecovery::default(),
-                    timeout,
-                    process,
-                ));
             }
-
             Event::ApplicationTerminated { psn } => {
-                if let Some((BProcess(process), entity)) = find_process(*psn) {
+                if let Some((BProcess(process), entity, _)) = find_process(*psn) {
                     forget_enhanced_ui_state(process.pid());
                     if let Ok(mut entity_commands) = commands.get_entity(entity) {
                         entity_commands.try_despawn();
@@ -674,6 +660,43 @@ pub(super) fn application_event_trigger(
             }
             _ => (),
         }
+    }
+
+    for (psn, (observer, pid_hint)) in launches {
+        if let Some((BProcess(process), entity, has_children)) = find_process(psn) {
+            if has_children {
+                continue;
+            }
+            if pid_hint.is_none() {
+                // Readiness KVO uses the same message as the initial launch.
+                // Re-arm an existing process instead of ignoring that signal.
+                let timeout = process_ready_timeout(process.name(), &mut commands);
+                if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                    entity_commands.try_insert((
+                        FreshMarker,
+                        crate::ecs::systems::PendingWindowRecovery::default(),
+                        timeout,
+                    ));
+                }
+                continue;
+            }
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_despawn();
+            }
+        }
+
+        let process: BProcess = Process::new(&psn, observer, pid_hint).into();
+        if process.pid() == 0 {
+            debug!("Skipping process with PID 0 (likely kernel_task).");
+            continue;
+        }
+        let timeout = process_ready_timeout(process.name(), &mut commands);
+        commands.spawn((
+            FreshMarker,
+            crate::ecs::systems::PendingWindowRecovery::default(),
+            timeout,
+            process,
+        ));
     }
 }
 

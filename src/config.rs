@@ -886,6 +886,14 @@ impl Config {
             .unwrap_or(true)
     }
 
+    pub fn snap_to_window(&self) -> bool {
+        self.inner()
+            .swipe
+            .as_ref()
+            .and_then(|swipe| swipe.snap_to_window)
+            .unwrap_or(false)
+    }
+
     pub fn swipe_deceleration(&self) -> f64 {
         let config = self.inner();
         config
@@ -2914,6 +2922,7 @@ fn test_config_defaults() {
     assert_eq!(config.border_radius(), expected_radius);
     assert_eq!(config.menubar_height(), None);
     assert!(config.menubar_enabled());
+    assert!(!config.snap_to_window());
 }
 
 #[test]
@@ -2938,6 +2947,14 @@ fn test_menubar_enabled_is_independent_of_workspace_indicator() {
         .expect("config should parse");
     assert!(!config.menubar_enabled());
     assert!(config.workspace_menu_status());
+}
+
+#[test]
+fn test_snap_to_window_config() {
+    let config = Config::try_from("[options]\n\n[swipe]\nsnap_to_window = true\n\n[bindings]\n")
+        .expect("config should parse");
+
+    assert!(config.snap_to_window());
 }
 
 #[test]
@@ -3580,6 +3597,7 @@ mod lua_setup_tests {
 }
 
 #[test]
+#[allow(clippy::float_cmp)]
 fn gesture_paging_defaults_and_overrides_are_resolved() {
     let defaults = Config::default();
     assert!(!defaults.swipe_gesture_paging());

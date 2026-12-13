@@ -207,9 +207,15 @@ impl Process {
     /// # Returns
     ///
     /// A `Pin<Box<Self>>` containing the new `Process` instance.
-    pub fn new(psn: &ProcessSerialNumber, observer: Retained<WorkspaceObserver>) -> Pin<Box<Self>> {
-        let mut pid: Pid = 0;
-        unsafe { GetProcessPID(psn, NonNull::from(&mut pid).as_ptr()) };
+    pub fn new(
+        psn: &ProcessSerialNumber,
+        observer: Retained<WorkspaceObserver>,
+        pid_hint: Option<Pid>,
+    ) -> Pin<Box<Self>> {
+        let mut pid = pid_hint.unwrap_or_default();
+        if pid_hint.is_none() {
+            unsafe { GetProcessPID(psn, NonNull::from(&mut pid).as_ptr()) };
+        }
 
         let mut nameref: *const CFString = std::ptr::null();
         unsafe { CopyProcessName(psn, &raw mut nameref) };
@@ -241,7 +247,6 @@ impl Process {
             .and_then(|app| app.bundleIdentifier())
             .map(|id| id.to_string())
     }
-
     /// Checks if the application associated with this process is observable (i.e., has a regular activation policy).
     /// It updates the internal `policy` field based on the `NSRunningApplication`'s activation policy.
     ///
@@ -386,6 +391,14 @@ impl Process {
     ///
     /// - Adds or removes KVO observers based on the application's launch and activation state.
     pub fn ready(&mut self) -> bool {
+        // Resolve the Cocoa application lazily: LaunchServices can register
+        // the process after Carbon has already announced it, so re-derive the
+        // pid from the PSN and look the app up again on each poll.
+        let psn = self.psn;
+        let mut pid = self.pid;
+        if unsafe { GetProcessPID(&raw const psn, &raw mut pid) } == 0 && pid != self.pid {
+            self.pid = pid;
+        }
         self.ready_with(lookup_running_application)
     }
 
