@@ -50,6 +50,7 @@ pub mod layout_ops;
 pub mod mouse;
 pub mod overview;
 pub mod params;
+pub mod parking;
 pub(crate) mod restore;
 pub mod script_state;
 pub mod scroll;
@@ -172,6 +173,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
     const APP_OBSERVABILITY_CHECK_FREQ: Duration = Duration::from_millis(200);
 
     app.init_resource::<SecureInputState>();
+    app.init_resource::<parking::ParkedWindowJournal>();
 
     let not_swiping = |scrolling: Query<&Scrolling, With<ActiveWorkspaceMarker>>| {
         scrolling
@@ -371,6 +373,9 @@ pub fn register_systems(app: &mut bevy::app::App) {
             systems::poll_secure_input
                 .run_if(not(resource_exists::<Initializing>))
                 .run_if(on_timer(SECURE_INPUT_CHECK_FREQ)),
+            parking::recover_orphaned_parked_windows
+                .run_if(not(resource_exists::<Initializing>))
+                .run_if(parking::has_pending_startup_recovery),
             restore::tick_restore_grace,
             state::periodic_state_save
                 .run_if(resource_exists::<state::LayoutStateFile>)
@@ -1252,6 +1257,9 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
         app.insert_resource(previous_state);
     }
     app.insert_resource(state::LayoutStateFile(state_file));
+    app.insert_resource(parking::ParkedWindowJournal::load_from_file(
+        parking::ParkedWindowJournal::default_file_path(),
+    ));
 
     // Overwrites the empty store `register_commands` put there, which is what
     // the mock harness keeps: only the real app reads the user's file.

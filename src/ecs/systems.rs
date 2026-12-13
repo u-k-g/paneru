@@ -1637,8 +1637,28 @@ pub(super) fn update_tab_indicators(
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_position(
     drag: Res<crate::ecs::drag::WindowDrag>,
+    displays: Query<&Display>,
+    mut parked_journal: Option<ResMut<crate::ecs::parking::ParkedWindowJournal>>,
     mut moved_windows: Populated<(Entity, &mut Window, &Position), Changed<Position>>,
 ) {
+    let display_bounds: Vec<IRect> = displays.iter().map(Display::bounds).collect();
+    if let Some(journal) = parked_journal.as_deref_mut()
+        && !display_bounds.is_empty()
+    {
+        for (entity, window, position) in &moved_windows {
+            if drag.holds(entity) {
+                continue;
+            }
+            if crate::ecs::parking::is_parked_origin(position.0, &display_bounds) {
+                let current = window.frame();
+                if !crate::ecs::parking::is_parked_origin(current.min, &display_bounds) {
+                    let pid = window.pid().unwrap_or(0);
+                    journal.record_before_park(window.id(), pid, current);
+                }
+            }
+        }
+    }
+
     // `par_iter_mut` runs on `ComputeTaskPool` worker threads, which have no
     // `CFRunLoop` of their own to drain thread-local autorelease pools.
     // Force 1 window per task: each `reposition` is an I/O-bound cross-process
@@ -1652,6 +1672,21 @@ pub(super) fn commit_window_position(
                 objc2::rc::autoreleasepool(|_| window.reposition(position.0));
             }
         });
+
+    if let Some(journal) = parked_journal.as_deref_mut()
+        && !display_bounds.is_empty()
+    {
+        for (entity, window, position) in &moved_windows {
+            if drag.holds(entity) {
+                continue;
+            }
+            if !crate::ecs::parking::is_parked_origin(position.0, &display_bounds)
+                && journal.contains(window.id())
+            {
+                journal.confirm_restored(window.id());
+            }
+        }
+    }
 }
 
 /// Windows awaiting post-refresh/post-slide position verification.
@@ -1825,12 +1860,14 @@ pub(super) fn restore_enhanced_ui() {
 /// screen, where their centers lie in another display or in none. Hidden apps'
 /// windows still hold tiled frames, so they are centered too. Floating and
 /// minimized windows stay where they are.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cleanup_on_exit(
     mut exit_events: MessageReader<AppExit>,
     mut all_windows: Query<(Entity, &mut Window, Option<&Unmanaged>)>,
     strips: Query<(&LayoutStrip, &ChildOf)>,
     displays: Query<&Display>,
     window_manager: Res<WindowManager>,
+    mut parked_journal: Option<ResMut<crate::ecs::parking::ParkedWindowJournal>>,
     mut overlay_mgr: Option<NonSendMut<OverlayManager>>,
     mut tab_indicator_mgr: Option<NonSendMut<TabIndicatorManager>>,
 ) {
@@ -1900,6 +1937,32 @@ pub(crate) fn cleanup_on_exit(
                 size
             );
             window.reposition(origin);
+
+            if let Some(journal) = parked_journal.as_deref_mut()
+                && journal.contains(window.id())
+            {
+                let mut restored = false;
+                let max_attempts = if journal.has_file_backing() { 3 } else { 1 };
+                for attempt in 0..max_attempts {
+                    if attempt > 0 {
+                        std::thread::sleep(Duration::from_millis(50));
+                        window.reposition(origin);
+                    }
+                    let actual_origin = window.update_frame().ok().map_or(origin, |rect| rect.min);
+                    if !crate::ecs::parking::is_parked_origin(actual_origin, &display_bounds) {
+                        restored = true;
+                        break;
+                    }
+                }
+                if restored {
+                    journal.confirm_restored(window.id());
+                } else {
+                    warn!(
+                        window_id = window.id(),
+                        "exit cleanup: window still reported parked; keeping recovery entry"
+                    );
+                }
+            }
         }
         // Hand back every flag the moves above (or a cut-short animation)
         // left disabled: nothing will run the delayed restoration after this.
