@@ -8,28 +8,35 @@
 //! app on exit leaves enough state to bring stranded windows back on the next
 //! launch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bevy::ecs::query::{Has, Without};
+use bevy::ecs::entity::Entity;
+use bevy::ecs::query::{Added, Changed, Has, Or, Without};
 use bevy::ecs::resource::Resource;
-use bevy::ecs::system::{Commands, Query, Res, ResMut};
+use bevy::ecs::system::{Commands, Populated, Query, Res, ResMut};
 use bevy::math::IRect;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::ecs::layout::{LayoutStrip, PARKED_STRIP_SLIVER};
 use crate::ecs::state::PaneruState;
-use crate::ecs::{ActiveWorkspaceMarker, ParkedTabMarker, SpawnCommandsExt, Unmanaged};
+use crate::ecs::{
+    ActiveDisplayMarker, ActiveWorkspaceMarker, ParkedTabMarker, Position, SpawnCommandsExt,
+    Unmanaged,
+};
 use crate::manager::{Display, Origin, Size, Window};
 use crate::platform::{Pid, WinID};
 
 pub const PARKED_WINDOWS_FILE_NAME: &str = "parked-windows.json";
 const PARKED_CORNER_MARGIN: i32 = PARKED_STRIP_SLIVER + 16;
+/// Window during which an app that just had a parked window restored stays
+/// eligible for off-screen modal dialog rescue.
+const RECENT_RESTORE_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedOrigin {
@@ -114,6 +121,7 @@ impl ParkedWindowEntry {
 pub struct ParkedWindowJournal {
     path: Option<PathBuf>,
     entries: HashMap<WinID, ParkedWindowEntry>,
+    recently_restored_apps: HashMap<Pid, Instant>,
     needs_startup_recovery: bool,
 }
 
@@ -132,6 +140,7 @@ impl ParkedWindowJournal {
         let mut journal = Self {
             path: Some(path.clone()),
             entries: HashMap::new(),
+            recently_restored_apps: HashMap::new(),
             needs_startup_recovery: false,
         };
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -226,7 +235,31 @@ impl ParkedWindowJournal {
             self.entries.insert(window_id, removed);
             return false;
         }
+        if removed.pid > 0 {
+            self.recently_restored_apps
+                .insert(removed.pid, Instant::now());
+        }
         true
+    }
+
+    /// Returns `true` if `pid` currently owns a parked window or had one
+    /// restored within [`RECENT_RESTORE_WINDOW`].
+    #[must_use]
+    pub fn has_parked_or_recently_restored_app(&self, pid: Pid, now: Instant) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        if self.entries.values().any(|entry| entry.pid == pid) {
+            return true;
+        }
+        self.recently_restored_apps
+            .get(&pid)
+            .is_some_and(|at| now.saturating_duration_since(*at) < RECENT_RESTORE_WINDOW)
+    }
+
+    pub fn prune_recently_restored(&mut self, now: Instant) {
+        self.recently_restored_apps
+            .retain(|_, at| now.saturating_duration_since(*at) < RECENT_RESTORE_WINDOW);
     }
 
     /// Drops entries for windows that no longer exist on the system.
@@ -359,6 +392,155 @@ pub fn clamp_restored_origin(saved_frame: IRect, displays: &[IRect]) -> Option<O
     ))
 }
 
+/// Returns `true` for dialog, sheet, drawer, or floating-panel roles/subroles
+/// that macOS or cross-platform toolkits can center over a parked parent window.
+#[must_use]
+pub fn is_modal_or_dialog(role: Option<&str>, subrole: Option<&str>) -> bool {
+    matches!(role, Some("AXSheet" | "AXDrawer"))
+        || matches!(
+            subrole,
+            Some("AXDialog" | "AXSystemDialog" | "AXFloatingWindow" | "AXSheet")
+        )
+}
+
+/// If `dialog_frame` is stranded off-screen or parked in a corner sliver (less
+/// than half its area visible on any display), returns a centered origin on
+/// `active_display`. Returns `None` when the dialog is already visibly on screen.
+#[must_use]
+pub fn rescue_dialog_origin(
+    dialog_frame: IRect,
+    displays: &[IRect],
+    active_display: IRect,
+) -> Option<Origin> {
+    let dialog_area =
+        i64::from(dialog_frame.width().max(0)) * i64::from(dialog_frame.height().max(0));
+    if dialog_area == 0 || displays.is_empty() {
+        return None;
+    }
+
+    let max_visible_area = displays
+        .iter()
+        .map(|display| {
+            let overlap = dialog_frame.intersect(*display);
+            i64::from(overlap.width().max(0)) * i64::from(overlap.height().max(0))
+        })
+        .max()
+        .unwrap_or(0);
+
+    let stranded =
+        is_parked_origin(dialog_frame.min, displays) || max_visible_area * 2 < dialog_area;
+    if !stranded {
+        return None;
+    }
+
+    let size = dialog_frame.size();
+    let centered = Origin::new(
+        active_display.min.x + (active_display.width() - size.x) / 2,
+        active_display.min.y + (active_display.height() - size.y) / 2,
+    );
+    let max_x =
+        (active_display.max.x - size.x.min(active_display.width())).max(active_display.min.x);
+    let max_y =
+        (active_display.max.y - size.y.min(active_display.height())).max(active_display.min.y);
+    Some(Origin::new(
+        centered.x.clamp(active_display.min.x, max_x),
+        centered.y.clamp(active_display.min.y, max_y),
+    ))
+}
+
+type FloatingCandidates<'w, 's> = Populated<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Window,
+        &'static Position,
+        &'static Unmanaged,
+    ),
+    Or<(Added<Unmanaged>, Changed<Position>)>,
+>;
+
+/// Rescues unmanaged off-screen modal dialogs and sheets spawned over a parked
+/// parent window onto the active display.
+pub fn rescue_offscreen_modals(
+    candidates: FloatingCandidates,
+    displays: Query<(&Display, Has<ActiveDisplayMarker>)>,
+    strips: Query<(&LayoutStrip, Has<ActiveWorkspaceMarker>)>,
+    parked_windows: Query<(Entity, &Window, Has<ParkedTabMarker>), Without<Unmanaged>>,
+    mut journal: ResMut<ParkedWindowJournal>,
+    mut commands: Commands,
+) {
+    let now = Instant::now();
+    journal.prune_recently_restored(now);
+
+    let mut display_bounds = Vec::new();
+    let mut active_bounds = None;
+    for (display, is_active) in &displays {
+        let bounds = display.bounds();
+        if is_active {
+            active_bounds = Some(bounds);
+        }
+        display_bounds.push(bounds);
+    }
+    let Some(active_display) = active_bounds.or_else(|| display_bounds.first().copied()) else {
+        return;
+    };
+
+    // Collect PIDs with currently parked windows lazily only if any floating
+    // candidate is actually stranded off-screen.
+    let mut parked_pids: Option<HashSet<Pid>> = None;
+
+    for (entity, window, position, unmanaged) in &candidates {
+        if !matches!(unmanaged, Unmanaged::Floating) {
+            continue;
+        }
+        let size = window.frame().size();
+        let live_frame = IRect::from_corners(position.0, position.0 + size);
+        let Some(target) = rescue_dialog_origin(live_frame, &display_bounds, active_display) else {
+            continue;
+        };
+
+        let Ok(pid) = window.pid() else {
+            continue;
+        };
+        let app_has_parked = journal.has_parked_or_recently_restored_app(pid, now) || {
+            let pids = parked_pids.get_or_insert_with(|| {
+                let mut set = HashSet::new();
+                for (win_entity, win, parked_tab) in &parked_windows {
+                    let on_hidden_strip = strips
+                        .iter()
+                        .any(|(strip, active)| !active && strip.contains(win_entity));
+                    if (on_hidden_strip || parked_tab)
+                        && let Ok(p) = win.pid()
+                    {
+                        set.insert(p);
+                    }
+                }
+                set
+            });
+            pids.contains(&pid)
+        };
+        if !app_has_parked {
+            continue;
+        }
+
+        let role = window.role().ok();
+        let subrole = window.subrole().ok();
+        if !is_modal_or_dialog(role.as_deref(), subrole.as_deref()) {
+            continue;
+        }
+
+        info!(
+            window_id = window.id(),
+            pid,
+            ?live_frame,
+            ?target,
+            "rescuing off-screen modal dialog onto active display"
+        );
+        commands.snap_entity_position(entity, target);
+    }
+}
+
 fn quarantine_corrupt(path: &Path, contents: &str) {
     let mut candidate = path.with_extension("corrupt.json");
     let mut suffix = 2u32;
@@ -483,5 +665,45 @@ mod tests {
         let saved_on_external = IRect::new(2200, 100, 3000, 700);
         let restored = clamp_restored_origin(saved_on_external, &[primary]).unwrap();
         assert_eq!(restored, Origin::new(640, 100));
+    }
+
+    #[test]
+    fn modal_rescue_centers_offscreen_dialogs_and_ignores_visible_ones() {
+        let display = IRect::new(0, 24, 1920, 1080);
+
+        assert!(is_modal_or_dialog(Some("AXWindow"), Some("AXDialog")));
+        assert!(is_modal_or_dialog(Some("AXSheet"), None));
+        assert!(!is_modal_or_dialog(
+            Some("AXWindow"),
+            Some("AXStandardWindow")
+        ));
+
+        // Dialog spawned over a parked parent at the bottom-right sliver.
+        let parked_dialog = IRect::new(1910, 1070, 2310, 1270);
+        let rescued = rescue_dialog_origin(parked_dialog, &[display], display).unwrap();
+        assert_eq!(rescued, Origin::new(760, 452));
+
+        // Dialog already visibly on screen must not be moved.
+        let visible_dialog = IRect::new(500, 300, 900, 500);
+        assert_eq!(
+            rescue_dialog_origin(visible_dialog, &[display], display),
+            None
+        );
+    }
+
+    #[test]
+    fn recently_restored_app_stays_eligible_within_grace_window() {
+        let mut journal = ParkedWindowJournal::default();
+        let frame = IRect::new(100, 100, 500, 500);
+        assert!(journal.record_before_park(11, 777, frame));
+        assert!(journal.has_parked_or_recently_restored_app(777, Instant::now()));
+        assert!(journal.confirm_restored(11));
+
+        let now = Instant::now();
+        assert!(journal.has_parked_or_recently_restored_app(777, now));
+        assert!(!journal.has_parked_or_recently_restored_app(
+            777,
+            now + RECENT_RESTORE_WINDOW + Duration::from_secs(1)
+        ));
     }
 }

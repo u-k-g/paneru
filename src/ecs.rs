@@ -376,6 +376,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
             parking::recover_orphaned_parked_windows
                 .run_if(not(resource_exists::<Initializing>))
                 .run_if(parking::has_pending_startup_recovery),
+            parking::rescue_offscreen_modals.run_if(not(resource_exists::<Initializing>)),
             restore::tick_restore_grace,
             state::periodic_state_save
                 .run_if(resource_exists::<state::LayoutStateFile>)
