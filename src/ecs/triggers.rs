@@ -1612,6 +1612,7 @@ pub(super) fn apply_window_positions(
     initializing: Option<Res<Initializing>>,
     restore: Option<Res<crate::ecs::restore::SessionRestore>>,
     restoration: Option<Res<PaneruState>>,
+    mut window_memory: Option<ResMut<crate::ecs::memory::WindowMemory>>,
     sent_hidden: Query<(), With<crate::ecs::desktop::SentToInactiveDesktop>>,
     mut ctx: WindowCtx,
 ) {
@@ -1686,10 +1687,35 @@ pub(super) fn apply_window_positions(
         let allready_inserted = existing_strip_active.is_some();
         let sent_to_inactive = sent_hidden.contains(entity);
         let mut on_hidden_space = existing_strip_active == Some(false) || sent_to_inactive;
-        if initializing.is_none()
+
+        let recalled = if initializing.is_none()
             && !allready_inserted
             && !sent_to_inactive
-            && let Some((target, is_active)) = home_strip(
+            && let Some(memory) = window_memory.as_deref_mut()
+            && let Some(bundle_id) = app.bundle_id()
+        {
+            memory.claim_placement(
+                &bundle_id,
+                window.document().as_deref(),
+                window.title().ok().as_deref(),
+                window.frame(),
+            )
+        } else {
+            None
+        };
+
+        if let Some(ref mem) = recalled
+            && mem.floating
+            && !properties.floating(window)
+        {
+            if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
+                entity_commands.try_insert(Unmanaged::Floating);
+            }
+            continue;
+        }
+
+        let resolved_target = if initializing.is_none() && !allready_inserted && !sent_to_inactive {
+            home_strip(
                 window.id(),
                 &workspaces
                     .iter()
@@ -1697,6 +1723,25 @@ pub(super) fn apply_window_positions(
                     .collect::<Vec<_>>(),
                 &window_manager,
             )
+            .map(|(default_target, default_active)| {
+                if let Some(ref mem) = recalled
+                    && mem.virtual_index > 0
+                    && let Some(space_id) = workspaces.get(default_target).ok().map(|w| w.1.id())
+                    && let Some((mem_entity, _, _, _, mem_active, _)) =
+                        workspaces.iter().find(|(_, s, _, _, _, _)| {
+                            s.id() == space_id && s.virtual_index == mem.virtual_index
+                        })
+                {
+                    (mem_entity, mem_active)
+                } else {
+                    (default_target, default_active)
+                }
+            })
+        } else {
+            None
+        };
+
+        if let Some((target, is_active)) = resolved_target
             && let Ok((_, mut strip, mut strip_position, strip_reposition, _, _)) =
                 workspaces.get_mut(target)
         {
@@ -1705,11 +1750,15 @@ pub(super) fn apply_window_positions(
                     .windows
                     .focused()
                     .and_then(|(_, focused)| strip.index_of(focused).ok());
-                // Attempt inserting the window at a pre-defined position.
-                let insert_at = properties.insertion().or_else(|| {
-                    // Otherwise attempt inserting it after the current focus.
-                    focused_index.and_then(|idx| (idx + 1 < strip.len()).then_some(idx + 1))
-                });
+                // Attempt inserting the window at a pre-defined position, or a
+                // remembered relaunch column when no rule sets an explicit index.
+                let insert_at = properties
+                    .insertion()
+                    .or_else(|| recalled.as_ref().map(|mem| mem.column_index))
+                    .or_else(|| {
+                        // Otherwise attempt inserting it after the current focus.
+                        focused_index.and_then(|idx| (idx + 1 < strip.len()).then_some(idx + 1))
+                    });
 
                 debug!("New window {entity} adding at {}", *strip);
                 match insert_at {

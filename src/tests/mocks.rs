@@ -647,6 +647,7 @@ impl MockState {
                 .map(|w| w.title.clone())
                 .unwrap_or_default())
         });
+        mw.expect_document().returning(|| None);
         // The mock reads its title from shared state every time, so there's
         // nothing to invalidate — but the call still needs an expectation.
         mw.expect_invalidate_title().return_const(());

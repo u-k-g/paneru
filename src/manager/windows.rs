@@ -704,6 +704,9 @@ pub trait WindowApi: Send + Sync {
     fn frame(&self) -> IRect;
     fn element(&self) -> Option<CFRetained<AXUIWrapper>>;
     fn title(&self) -> Result<String>;
+    fn document(&self) -> Option<String> {
+        None
+    }
     /// Drops the cached title so the next [`Self::title`] reads it afresh.
     /// Called when the app reports the title changed.
     fn invalidate_title(&self);
@@ -1232,6 +1235,10 @@ impl WindowApi for WindowOS {
         let title = self.ax_element.title()?;
         *self.title.force_write() = Some(title.clone());
         Ok(title)
+    }
+
+    fn document(&self) -> Option<String> {
+        self.ax_element.document().ok()
     }
 
     fn invalidate_title(&self) {
