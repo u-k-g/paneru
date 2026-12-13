@@ -2114,10 +2114,13 @@ pub(super) fn settle_refused_resize(
     mut waiting: RefusedResizes,
     mut windows: ResizedWindows,
     resizing: Query<(), With<ResizeMarker>>,
-    layout_strips: Query<&LayoutStrip>,
+    learned_mins: Query<&crate::ecs::LearnedMinSize>,
+    mut layout_strips: Query<&mut LayoutStrip>,
     time: Res<Time>,
     mut commands: Commands,
 ) {
+    const MIN_REFUSAL_TOLERANCE: i32 = 2;
+
     for (entity, position, reposition, mut wait) in &mut waiting {
         if !wait.timer.tick(time.delta()).is_finished() {
             continue;
@@ -2143,6 +2146,7 @@ pub(super) fn settle_refused_resize(
         };
         let mut owner = None;
         let mut refused = false;
+        let mut learned_height_grew = false;
         let mut complete = true;
         let mut column_width = 0;
         for member in column.window_iter() {
@@ -2163,6 +2167,22 @@ pub(super) fn settle_refused_resize(
             }
             if member == entity {
                 refused = !sizes_match(size, wait.requested);
+                if refused {
+                    let prev = learned_mins.get(entity).copied().unwrap_or_default();
+                    let mut next = prev;
+                    if size.x > wait.requested.x + MIN_REFUSAL_TOLERANCE {
+                        next.min_width = next.min_width.max(size.x);
+                    }
+                    if size.y > wait.requested.y + MIN_REFUSAL_TOLERANCE {
+                        next.min_height = next.min_height.max(size.y);
+                    }
+                    if next != prev
+                        && let Ok(mut entity_commands) = commands.get_entity(entity)
+                    {
+                        learned_height_grew = next.min_height > prev.min_height;
+                        entity_commands.try_insert(next);
+                    }
+                }
             }
             if stayed_in_place && focused && destination_x(position, reposition) == wait.x {
                 owner = Some(member);
@@ -2178,6 +2198,13 @@ pub(super) fn settle_refused_resize(
                 && bounds.0.x != column_width
             {
                 bounds.0.x = column_width;
+            }
+        }
+        if learned_height_grew {
+            for mut strip in &mut layout_strips {
+                if strip.contains(entity) {
+                    strip.set_changed();
+                }
             }
         }
         if refused && let Some(owner) = owner {

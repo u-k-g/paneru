@@ -603,6 +603,14 @@ pub struct Position(pub Origin);
 #[derive(Component, Clone, Debug, Deref, DerefMut)]
 pub struct Bounds(pub Size);
 
+/// Minimum dimensions learned when an application refuses to shrink a window
+/// to a requested size during Accessibility resize reconciliation.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LearnedMinSize {
+    pub min_width: i32,
+    pub min_height: i32,
+}
+
 #[derive(Component, Clone, Debug, Deref, DerefMut)]
 pub struct WidthRatio(pub f64);
 

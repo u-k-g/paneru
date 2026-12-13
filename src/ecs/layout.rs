@@ -1206,6 +1206,7 @@ impl LayoutStrip {
             .or_else(|| column.window_iter().find_map(resolve))
     }
 
+    #[cfg(test)]
     #[instrument(level = Level::TRACE, skip_all, fields(layout_strip_height))]
     pub fn relative_positions<W>(
         &self,
@@ -1214,6 +1215,22 @@ impl LayoutStrip {
     ) -> impl Iterator<Item = (Entity, IRect)>
     where
         W: Fn(Entity) -> Option<IRect>,
+    {
+        self.relative_positions_with_mins(layout_strip_height, get_window_frame, &|_| {
+            MIN_WINDOW_HEIGHT
+        })
+    }
+
+    #[instrument(level = Level::TRACE, skip_all, fields(layout_strip_height))]
+    pub fn relative_positions_with_mins<W, M>(
+        &self,
+        layout_strip_height: i32,
+        get_window_frame: &W,
+        get_min_height: &M,
+    ) -> impl Iterator<Item = (Entity, IRect)>
+    where
+        W: Fn(Entity) -> Option<IRect>,
+        M: Fn(Entity) -> i32,
     {
         self.column_positions(get_window_frame)
             .filter_map(move |(column, position)| {
@@ -1239,16 +1256,31 @@ impl LayoutStrip {
                 let heights = if is_tabbed_column {
                     vec![layout_strip_height; items.len()]
                 } else {
-                    let current_heights = items
-                        .iter()
-                        .filter_map(|item| item.top().and_then(get_window_frame))
-                        .map(|frame| frame.height())
-                        .collect::<Vec<_>>();
+                    let mut current_heights = Vec::with_capacity(items.len());
+                    let mut item_mins = Vec::with_capacity(items.len());
+                    for item in &items {
+                        if let Some(top) = item.top()
+                            && let Some(frame) = get_window_frame(top)
+                        {
+                            current_heights.push(frame.height());
+                            let learned_min = item
+                                .window_iter()
+                                .map(get_min_height)
+                                .max()
+                                .unwrap_or(MIN_WINDOW_HEIGHT)
+                                .max(MIN_WINDOW_HEIGHT);
+                            item_mins.push(learned_min);
+                        }
+                    }
                     // When binpack gives up, for example on a column too short
                     // for every window's minimum, an even split still places
                     // every window rather than leaving the column out.
-                    binpack_heights(&current_heights, MIN_WINDOW_HEIGHT, layout_strip_height)
-                        .unwrap_or_else(|| even_heights(current_heights.len(), layout_strip_height))
+                    let base =
+                        binpack_heights(&current_heights, MIN_WINDOW_HEIGHT, layout_strip_height)
+                            .unwrap_or_else(|| {
+                                even_heights(current_heights.len(), layout_strip_height)
+                            });
+                    enforce_min_heights(&base, &item_mins, layout_strip_height)
                 };
 
                 // Every window in a column shares one width, so a window
@@ -1655,6 +1687,73 @@ fn binpack_heights(heights: &[i32], min_height: i32, total_height: i32) -> Optio
     Some(output)
 }
 
+/// Adjusts stacked heights so windows with learned minimum heights above
+/// [`MIN_WINDOW_HEIGHT`] receive at least their learned floor while siblings
+/// give up spare height above their own floors. Leaves `heights` unchanged
+/// when no window has a learned floor above [`MIN_WINDOW_HEIGHT`].
+fn enforce_min_heights(heights: &[i32], mins: &[i32], total_height: i32) -> Vec<i32> {
+    if heights.len() <= 1
+        || heights.len() != mins.len()
+        || mins.iter().all(|&m| m <= MIN_WINDOW_HEIGHT)
+    {
+        return heights.to_vec();
+    }
+
+    let capped_mins: Vec<i32> = mins
+        .iter()
+        .map(|&m| m.clamp(1, total_height.max(1)))
+        .collect();
+    let min_sum: i64 = capped_mins.iter().map(|&m| i64::from(m)).sum();
+    if min_sum > i64::from(total_height) {
+        // Over-constrained column: preserve existing fallback rather than
+        // overflowing past `total_height`.
+        return heights.to_vec();
+    }
+
+    let mut out = heights.to_vec();
+    let mut deficit: i64 = 0;
+    for (h, &floor) in out.iter_mut().zip(&capped_mins) {
+        if *h < floor {
+            deficit += i64::from(floor - *h);
+            *h = floor;
+        }
+    }
+    if deficit == 0 {
+        return out;
+    }
+
+    let total_spare: i64 = out
+        .iter()
+        .zip(&capped_mins)
+        .map(|(&h, &floor)| i64::from((h - floor).max(0)))
+        .sum();
+    if total_spare <= 0 {
+        return out;
+    }
+
+    let mut remaining = deficit;
+    for (h, &floor) in out.iter_mut().zip(&capped_mins) {
+        let spare = i64::from((*h - floor).max(0));
+        if spare == 0 || remaining == 0 {
+            continue;
+        }
+        let reduction = ((deficit * spare) / total_spare).min(spare).min(remaining);
+        *h -= i32::try_from(reduction).unwrap_or(0);
+        remaining -= reduction;
+    }
+    // Absorb rounding remainder from any sibling still above its floor.
+    for (h, &floor) in out.iter_mut().zip(&capped_mins) {
+        if remaining == 0 {
+            break;
+        }
+        let spare = i64::from((*h - floor).max(0));
+        let take = spare.min(remaining);
+        *h -= i32::try_from(take).unwrap_or(0);
+        remaining -= take;
+    }
+    out
+}
+
 /// `total_height` split into `count` heights that sum to it exactly.
 fn even_heights(count: usize, total_height: i32) -> Vec<i32> {
     let Ok(count) = i32::try_from(count) else {
@@ -1713,6 +1812,7 @@ fn stack_item_has_changed_window(item: &StackItem, changed_entities: &EntityHash
 pub(super) fn layout_strip_changed(
     changed_strips: Populated<(&LayoutStrip, &ChildOf), Changed<LayoutStrip>>,
     mut windows: WindowFrames,
+    learned_mins: Query<&crate::ecs::LearnedMinSize>,
     displays: DisplayViewports,
     config: Res<Config>,
 ) {
@@ -1725,6 +1825,11 @@ pub(super) fn layout_strip_changed(
             })
             .ok()
     };
+    let get_min_height = |entity| {
+        learned_mins.get(entity).map_or(MIN_WINDOW_HEIGHT, |min| {
+            min.min_height.max(MIN_WINDOW_HEIGHT)
+        })
+    };
 
     let changed = changed_strips
         .into_iter()
@@ -1733,7 +1838,11 @@ pub(super) fn layout_strip_changed(
                 .get(child_of.parent())
                 .map(|(display, dock)| {
                     let height = display.actual_display_bounds(dock, &config).height();
-                    layout_strip.relative_positions(height, &get_window_frame)
+                    layout_strip.relative_positions_with_mins(
+                        height,
+                        &get_window_frame,
+                        &get_min_height,
+                    )
                 })
                 .ok()
         })
@@ -3754,5 +3863,31 @@ mod tests {
             strip.resolve_column(columns[3], |_| Option::<i32>::None),
             None
         );
+    }
+
+    #[test]
+    fn enforce_min_heights_refits_siblings_around_tall_learned_floor() {
+        // Without learned floors above MIN_WINDOW_HEIGHT, heights are untouched.
+        assert_eq!(
+            enforce_min_heights(&[300, 300, 300], &[200, 200, 200], 900),
+            vec![300, 300, 300]
+        );
+
+        // Window 0 learned a 460px minimum height in a 900px column; siblings
+        // absorb the 160px difference while staying above their own 200px floor.
+        let refit = enforce_min_heights(&[300, 300, 300], &[460, 200, 200], 900);
+        assert_eq!(refit, vec![460, 220, 220]);
+        assert_eq!(refit.iter().sum::<i32>(), 900);
+
+        // Distinct learned floors for multiple windows still sum exactly.
+        let multi = enforce_min_heights(&[333, 333, 334], &[400, 350, 200], 1000);
+        assert!(multi[0] >= 400);
+        assert!(multi[1] >= 350);
+        assert!(multi[2] >= 200);
+        assert_eq!(multi.iter().sum::<i32>(), 1000);
+
+        // Over-constrained column does not overflow total_height.
+        let over = enforce_min_heights(&[300, 300], &[400, 400], 600);
+        assert_eq!(over, vec![300, 300]);
     }
 }

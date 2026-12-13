@@ -1181,9 +1181,11 @@ fn step_ratio(ratio: f64, direction: ResizeDirection, step: f64, min_ratio: f64)
 /// Only stacks are eligible: `binpack_heights` stretches a column's lone member
 /// to the full strip height, so a height written anywhere else is overwritten on
 /// the next layout pass.
+#[allow(clippy::too_many_lines)]
 fn resize_window_vertical(
     mut messages: WindowCommands,
     windows: Windows,
+    learned_mins: Query<&crate::ecs::LearnedMinSize>,
     active_display: ActiveDisplay,
     config: Res<Config>,
     mut commands: Commands,
@@ -1242,8 +1244,18 @@ fn resize_window_vertical(
         return;
     };
 
+    let item_min = |item: &StackItem| {
+        item.window_iter()
+            .filter_map(|e| learned_mins.get(e).ok().map(|m| m.min_height))
+            .max()
+            .unwrap_or(MIN_WINDOW_HEIGHT)
+            .max(MIN_WINDOW_HEIGHT)
+    };
+    let focused_min = item_min(&items[position]);
+    let neighbour_min = item_min(&items[neighbour]);
+
     let pair = frame.height() + neighbour_frame.height();
-    if pair < 2 * MIN_WINDOW_HEIGHT {
+    if pair < focused_min + neighbour_min {
         return;
     }
 
@@ -1283,7 +1295,7 @@ fn resize_window_vertical(
             }),
     };
     let new_height = round_px(next_ratio * f64::from(viewport.height()))
-        .clamp(MIN_WINDOW_HEIGHT, pair - MIN_WINDOW_HEIGHT);
+        .clamp(focused_min, pair - neighbour_min);
 
     // Leaving the pair's total untouched is what makes the new height survive
     // `binpack_heights`, which hands the column's last item the remainder.
