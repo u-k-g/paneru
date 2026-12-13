@@ -417,6 +417,8 @@ pub enum Command {
     /// A command to restart the window manager service.
     Restart,
     PrintState,
+    /// Records an immediate sanitized diagnostic snapshot in `journal.jsonl`.
+    MarkWrong,
     /// Invokes a Lua keybind handler by its registry id (see the daemon's
     /// `crate::lua`). Never produced by parsing; the runtime issues it directly.
     Lua(u32),

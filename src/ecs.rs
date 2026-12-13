@@ -45,6 +45,7 @@ pub mod desktop;
 pub mod display;
 pub(crate) mod drag;
 pub mod focus;
+pub mod journal;
 pub mod layout;
 pub mod layout_ops;
 pub mod memory;
@@ -176,6 +177,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
     app.init_resource::<SecureInputState>();
     app.init_resource::<parking::ParkedWindowJournal>();
     app.init_resource::<memory::WindowMemory>();
+    app.init_resource::<journal::FlightJournal>();
 
     let not_swiping = |scrolling: Query<&Scrolling, With<ActiveWorkspaceMarker>>| {
         scrolling
@@ -395,6 +397,18 @@ pub fn register_systems(app: &mut bevy::app::App) {
             memory::save_window_memory_on_exit
                 .run_if(not(resource_exists::<Initializing>))
                 .run_if(on_message::<AppExit>),
+            journal::record_startup_journal
+                .run_if(not(resource_exists::<Initializing>))
+                .run_if(journal::needs_startup_journal),
+            journal::record_secure_input_journal.run_if(resource_changed::<SecureInputState>),
+            journal::record_periodic_snapshot
+                .run_if(not(resource_exists::<Initializing>))
+                .run_if(on_timer(Duration::from_mins(30))),
+            journal::detect_model_screen_drift
+                .run_if(not(resource_exists::<Initializing>))
+                .run_if(on_timer(Duration::from_secs(1))),
+            journal::handle_mark_wrong.run_if(on_message::<Event>),
+            journal::record_exit_journal.run_if(on_message::<AppExit>),
             script_state::periodic_script_state_save.run_if(on_timer(Duration::from_mins(5))),
             script_state::script_state_cleanup_on_exit.run_if(on_message::<AppExit>),
         )
@@ -1296,6 +1310,9 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
     ));
     app.insert_resource(memory::WindowMemory::load_from_file(
         memory::WindowMemory::default_file_path(),
+    ));
+    app.insert_resource(journal::FlightJournal::new(
+        journal::FlightJournal::default_file_path(),
     ));
 
     // Overwrites the empty store `register_commands` put there, which is what

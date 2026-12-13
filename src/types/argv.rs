@@ -44,6 +44,7 @@ pub fn parse_command(argv: &[&str]) -> Result<Command> {
     let command = *argv.first().unwrap_or(&"");
     Ok(match command {
         "printstate" => Command::PrintState,
+        "markwrong" if argv.len() == 1 => Command::MarkWrong,
         "window" => Command::Window(parse_operation(&argv[1..])?),
         "desktop" => Command::Desktop(parse_desktop_operation(&argv[1..])?),
         "mouse" => Command::Mouse(parse_mouse_move(&argv[1..])?),
@@ -312,6 +313,7 @@ impl Command {
             Command::Quit => vec!["quit".to_string()],
             Command::Restart => vec!["restart".to_string()],
             Command::PrintState => vec!["printstate".to_string()],
+            Command::MarkWrong => vec!["markwrong".to_string()],
             Command::MenuBar(enabled) => {
                 vec![if *enabled { "showmenu" } else { "hidemenu" }.to_string()]
             }
@@ -548,6 +550,7 @@ mod tests {
             Command::Quit,
             Command::Restart,
             Command::PrintState,
+            Command::MarkWrong,
             Command::MenuBar(true),
             Command::MenuBar(false),
             Command::Overview,

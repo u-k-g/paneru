@@ -142,6 +142,17 @@ pub enum SubCmd {
         #[clap(subcommand)]
         state: StateCmd,
     },
+
+    /// Marks the diagnostic journal (`journal.jsonl`) with an immediate
+    /// sanitized snapshot of current window frames.
+    Wrong,
+
+    /// Summarizes the diagnostic flight recorder (`journal.jsonl`), optionally
+    /// limited to the last `hours` hours.
+    Doctor {
+        /// Optional time window in hours (omit to summarize the full journal).
+        hours: Option<u64>,
+    },
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -258,6 +269,15 @@ fn main() -> Result<()> {
         SubCmd::Query { query } => client::run(ClientCommand::Query(query.kind()))?,
         SubCmd::Subscribe { json: _ } => client::run(ClientCommand::Subscribe)?,
         SubCmd::State { state } => client::run(ClientCommand::ScriptState(state.request()?))?,
+        SubCmd::Wrong => client::run(ClientCommand::Send(vec!["markwrong".to_owned()]))?,
+        SubCmd::Doctor { hours } => {
+            let path = ecs::journal::FlightJournal::default_file_path();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let summary = ecs::journal::summarize_journal(&path, hours, now);
+            print!("{}", summary.render(&path, hours));
+        }
     }
     Ok(())
 }
