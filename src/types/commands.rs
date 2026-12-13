@@ -262,6 +262,9 @@ pub enum Operation {
     /// focus on a sibling remaining in the stack instead of following the
     /// ejected window.
     Expel,
+    /// Detaches the focused native tab into a new window via the application's
+    /// `Move Tab to New Window` Accessibility menu item.
+    DetachTab,
     /// Toggles the focused window's stack between a normal split display
     /// (all windows visible, sharing height) and a tabbed display (one
     /// window visible at a time, sharing the full column). Cycle tabs with

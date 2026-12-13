@@ -61,6 +61,7 @@ pub(crate) mod presenter;
 mod process;
 mod skylight;
 pub mod spaces;
+pub(crate) mod tabs;
 mod windows;
 
 pub type Origin = IVec2;

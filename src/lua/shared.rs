@@ -202,6 +202,7 @@ fn window_table(lua: &Lua, dispatch: &Dispatch) -> Result<Table> {
         ("unstack", Operation::Stack(false)),
         ("consume", Operation::Consume),
         ("expel", Operation::Expel),
+        ("detach_tab", Operation::DetachTab),
         ("full_width", Operation::FullWidth),
         ("grow", Operation::Resize(ResizeDirection::Grow)),
         ("shrink", Operation::Resize(ResizeDirection::Shrink)),

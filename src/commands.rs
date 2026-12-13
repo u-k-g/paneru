@@ -187,6 +187,7 @@ pub fn register_commands(app: &mut bevy::app::App) {
         (
             copy_window_rule,
             toggle_tabbed_display_handler,
+            detach_tab_handler,
             consume_windows_handler,
             expel_windows_handler,
         )
@@ -968,6 +969,34 @@ fn mark_manual_offset(
         entity_commands.try_insert(ManualStripOffset {
             signature: strip_signature(strip, windows),
         });
+    }
+}
+
+/// Detaches the focused native tab into a new window via `AXMenuBar` press.
+fn detach_tab_handler(mut messages: WindowCommands, windows: Windows, mut commands: Commands) {
+    if filter_window_operations(&mut messages, |op| matches!(op, Operation::DetachTab))
+        .next()
+        .is_none()
+    {
+        return;
+    }
+
+    let Some((window, _)) = windows.focused() else {
+        return;
+    };
+    let Ok(pid) = window.pid() else {
+        return;
+    };
+    match crate::manager::tabs::detach_focused_tab(pid) {
+        crate::manager::tabs::TabDetachResult::Detached => {
+            debug!(pid, window_id = window.id(), "detached focused native tab");
+        }
+        crate::manager::tabs::TabDetachResult::SingleTabOrUnsupported => {
+            commands.flash_message("No detachable tab in focused window".to_owned(), 2.0);
+        }
+        crate::manager::tabs::TabDetachResult::Error(err) => {
+            tracing::warn!(pid, %err, "failed to detach focused native tab");
+        }
     }
 }
 

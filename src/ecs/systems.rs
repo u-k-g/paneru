@@ -30,9 +30,9 @@ use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLI
 use crate::ecs::params::{ActiveDisplay, FrameActivity, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, BruteforceWindows, FlashMessage, FocusedMarker, Initializing,
-    LowPowerMode, MissionControlActive, ParkedTabMarker, Position, ReadDisplayProperties,
-    RestoreWindowState, Scrolling, SecureInputState, SendMessageTrigger, SpawnCommandsExt,
-    SystemTheme, Unmanaged, WidthRatio, WindowProperties,
+    LowPowerMode, MissionControlActive, ParkedTabMarker, PendingTabHandoff, Position,
+    ReadDisplayProperties, RestoreWindowState, Scrolling, SecureInputState, SendMessageTrigger,
+    SpawnCommandsExt, SystemTheme, TabHandoffExpired, Unmanaged, WidthRatio, WindowProperties,
 };
 use crate::events::{Event, InputEvent, OverviewEvent};
 use crate::manager::{
@@ -2355,6 +2355,7 @@ pub(crate) fn regroup_stray_native_tabs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn detect_tabbed_windows(
     created: Populated<(Entity, &Position, &Bounds, &ChildOf), Added<Window>>,
     windows: Query<(Entity, &Window, &Position, &Bounds, &ChildOf), With<Window>>,
@@ -2362,8 +2363,11 @@ pub(crate) fn detect_tabbed_windows(
     mut workspaces: Query<(&mut LayoutStrip, Has<ActiveWorkspaceMarker>)>,
     window_manager: Res<WindowManager>,
     active_display: Single<&Display, With<ActiveDisplayMarker>>,
+    initializing: Option<Res<Initializing>>,
     mut commands: Commands,
 ) {
+    const TAB_HANDOFF_GRACE: Duration = Duration::from_millis(120);
+
     let display_bounds = active_display.bounds();
     let Some(workspace_entities) = workspaces
         .iter()
@@ -2396,6 +2400,13 @@ pub(crate) fn detect_tabbed_windows(
         let ax_window_ids = app.ax_window_ids();
         // A leader the app has stopped showing is the tab this one replaced.
         let hidden_leader = |leader_id| !app_shows_window(&ax_window_ids, &on_screen, leader_id);
+
+        let exact_match_leader = same_size
+            .iter()
+            .find(|(_, _, Position(leader_position), _, _)| {
+                leader_position.chebyshev_distance(*position) <= 1
+            })
+            .map(|(leader, window, _, _, _)| (*leader, window.id()));
 
         // Now check whether any of these found windows have the same position?
         let tabbed = same_size
@@ -2438,6 +2449,86 @@ pub(crate) fn detect_tabbed_windows(
             {
                 commands.focus_entity(entity, false);
             }
+        } else if initializing.is_none()
+            && let Some((leader, _)) = exact_match_leader
+            && !crate::ecs::parking::is_parked_origin(*position, &[display_bounds])
+            && let Ok(mut entity_commands) = commands.get_entity(entity)
+        {
+            // Mid-handoff native tab switch: the incoming tab appeared at the
+            // exact same frame while the outgoing tab is still listed. Defer
+            // placement briefly so routing rules do not split the tab group.
+            debug!(
+                "Deferring placement of {entity} during potential native tab handoff with {leader}"
+            );
+            entity_commands.try_insert(PendingTabHandoff {
+                leader,
+                timer: bevy::time::Timer::new(TAB_HANDOFF_GRACE, bevy::time::TimerMode::Once),
+            });
+        }
+    }
+}
+
+/// Resolves windows deferred by [`detect_tabbed_windows`] during a potential
+/// native tab handoff. Converts them to tabs as soon as the outgoing leader
+/// hides, or releases them to normal placement once the grace timer expires.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_pending_tab_handoffs(
+    mut pending: Populated<(Entity, &Position, &Bounds, &ChildOf, &mut PendingTabHandoff)>,
+    windows: Query<(&Window, &Position, &Bounds), Without<PendingTabHandoff>>,
+    apps: Query<&Application>,
+    mut workspaces: Query<&mut LayoutStrip>,
+    window_manager: Res<WindowManager>,
+    time: Res<Time>,
+    mut commands: Commands,
+) {
+    let on_screen = window_manager.windows_on_screen().unwrap_or_default();
+
+    for (entity, Position(position), Bounds(bounds), child, mut handoff) in &mut pending {
+        handoff.timer.tick(time.delta());
+
+        let leader = handoff.leader;
+        let Ok(app) = apps.get(child.parent()) else {
+            if let Ok(mut cmd) = commands.get_entity(entity) {
+                cmd.try_remove::<PendingTabHandoff>()
+                    .try_insert(TabHandoffExpired);
+            }
+            continue;
+        };
+
+        let converted = if let Ok((leader_window, Position(leader_pos), Bounds(leader_bounds))) =
+            windows.get(leader)
+        {
+            let still_matches = leader_pos.chebyshev_distance(*position) <= 1
+                && leader_bounds.chebyshev_distance(*bounds) <= 1;
+            let ax_window_ids = app.ax_window_ids();
+            let leader_hidden = !app_shows_window(&ax_window_ids, &on_screen, leader_window.id());
+            if still_matches
+                && leader_hidden
+                && let Some(mut strip) = workspaces.iter_mut().find(|strip| strip.contains(leader))
+                && strip
+                    .convert_to_tabs(leader, entity)
+                    .inspect_err(|err| error!("Failed to convert deferred tab: {err}"))
+                    .is_ok()
+            {
+                commands.focus_entity(entity, false);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if converted {
+            if let Ok(mut cmd) = commands.get_entity(entity) {
+                cmd.try_remove::<PendingTabHandoff>();
+            }
+        } else if handoff.timer.is_finished()
+            && let Ok(mut cmd) = commands.get_entity(entity)
+        {
+            debug!("Tab handoff grace expired for {entity}; releasing to normal placement");
+            cmd.try_remove::<PendingTabHandoff>()
+                .try_insert(TabHandoffExpired);
         }
     }
 }

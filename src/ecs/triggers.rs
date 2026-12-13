@@ -5,7 +5,7 @@ use bevy::ecs::hierarchy::{ChildOf, Children};
 use bevy::ecs::lifecycle::{Add, Insert, Remove, RemovedComponents};
 use bevy::ecs::message::{MessageReader, MessageWriter};
 use bevy::ecs::observer::On;
-use bevy::ecs::query::{Added, Has, With, Without};
+use bevy::ecs::query::{Added, Has, Or, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{
     Commands, NonSendMut, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
@@ -34,9 +34,9 @@ use crate::ecs::state::PaneruState;
 use crate::ecs::workspace::RestoreFocusMarker;
 use crate::ecs::{
     ActiveWorkspaceMarker, AwaitResize, Bounds, DockPosition, Initializing, LayoutPosition,
-    Position, ReparkSuppressed, RepositionMarker, ResizeAnchor, ResizeMarker, RestoreWindowState,
-    Scrolling, SendMessageTrigger, SpawnCommandsExt, VerifyFocus, VerifyWindowPosition, WidthRatio,
-    WindowProperties,
+    PendingTabHandoff, Position, ReparkSuppressed, RepositionMarker, ResizeAnchor, ResizeMarker,
+    RestoreWindowState, Scrolling, SendMessageTrigger, SpawnCommandsExt, TabHandoffExpired,
+    VerifyFocus, VerifyWindowPosition, WidthRatio, WindowProperties,
 };
 use crate::events::{DestroySource, Event};
 use crate::manager::{
@@ -1598,10 +1598,14 @@ type SpawnStrips<'w, 's> = Query<
     Without<Window>,
 >;
 
+type PlaceableWindows<'w, 's> =
+    Populated<'w, 's, Entity, Or<(Added<Window>, Added<TabHandoffExpired>)>>;
+
 #[instrument(level = Level::DEBUG, skip_all)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn apply_window_positions(
-    added: Populated<Entity, Added<Window>>,
+    added: PlaceableWindows,
+    pending_handoff: Query<(), With<PendingTabHandoff>>,
     mut workspaces: SpawnStrips,
     window_manager: Res<WindowManager>,
     apps: Query<&Application>,
@@ -1612,6 +1616,13 @@ pub(super) fn apply_window_positions(
     mut ctx: WindowCtx,
 ) {
     for entity in added {
+        if pending_handoff.contains(entity) {
+            debug!("Deferring placement for {entity} awaiting native tab handoff.");
+            continue;
+        }
+        if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
+            entity_commands.try_remove::<TabHandoffExpired>();
+        }
         if workspaces
             .iter()
             .any(|(_, strip, _, _, _, _)| strip.tabbed(entity))

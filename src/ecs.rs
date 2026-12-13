@@ -350,6 +350,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
             (
                 triggers::apply_window_defaults,
                 systems::detect_tabbed_windows.run_if(native_tabs_enabled),
+                systems::resolve_pending_tab_handoffs.run_if(native_tabs_enabled),
                 triggers::apply_window_positions,
             )
                 .chain()
@@ -620,6 +621,22 @@ pub struct FullWidthMarker {
 /// removes the marker so subsequent strip movements animate normally.
 #[derive(Component)]
 pub struct ParkedTabMarker;
+
+/// Marks a newly spawned window that landed on the exact same frame as an
+/// existing window of the same application while that sibling is still listed.
+/// Holding placement briefly prevents native tab switches from flashing a stray
+/// column or firing window routing rules before the outgoing tab hides.
+#[derive(Component, Debug)]
+pub struct PendingTabHandoff {
+    pub leader: Entity,
+    pub timer: Timer,
+}
+
+/// One-shot marker inserted when [`PendingTabHandoff`] expires without the
+/// sibling hiding, releasing the window to normal placement in
+/// `apply_window_positions`.
+#[derive(Component, Debug)]
+pub struct TabHandoffExpired;
 
 /// Enum component indicating the unmanaged state of a window.
 #[derive(Component, Debug)]
