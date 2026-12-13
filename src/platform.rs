@@ -41,6 +41,7 @@ pub(crate) mod input;
 mod mission_control;
 pub mod notify;
 mod process;
+pub(crate) mod secure_input;
 pub mod service;
 mod workspace;
 

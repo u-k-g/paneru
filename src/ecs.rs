@@ -168,7 +168,10 @@ pub fn register_systems(app: &mut bevy::app::App) {
     const CLOSED_WINDOW_CHECK_FREQ: Duration = Duration::from_secs(1);
     const UNORDERED_WINDOW_SWEEP_FREQ: Duration = Duration::from_secs(5);
     const LOW_POWER_MODE_CHECK: Duration = Duration::from_mins(1);
+    const SECURE_INPUT_CHECK_FREQ: Duration = Duration::from_millis(500);
     const APP_OBSERVABILITY_CHECK_FREQ: Duration = Duration::from_millis(200);
+
+    app.init_resource::<SecureInputState>();
 
     let not_swiping = |scrolling: Query<&Scrolling, With<ActiveWorkspaceMarker>>| {
         scrolling
@@ -365,6 +368,9 @@ pub fn register_systems(app: &mut bevy::app::App) {
             systems::update_low_power_state
                 .run_if(resource_exists::<LowPowerMode>)
                 .run_if(on_timer(LOW_POWER_MODE_CHECK)),
+            systems::poll_secure_input
+                .run_if(not(resource_exists::<Initializing>))
+                .run_if(on_timer(SECURE_INPUT_CHECK_FREQ)),
             restore::tick_restore_grace,
             state::periodic_state_save
                 .run_if(resource_exists::<state::LayoutStateFile>)
@@ -836,6 +842,14 @@ pub struct VerifyWindowSize;
 
 #[derive(Deref, DerefMut, Resource)]
 pub struct LowPowerMode(pub bool);
+
+/// Tracks whether macOS Secure Event Input is currently held by another process.
+#[derive(Resource, Default, Debug, Clone, PartialEq, Eq)]
+pub struct SecureInputState {
+    pub active: bool,
+    pub holder_pid: Option<i32>,
+    pub holder_name: Option<String>,
+}
 
 #[derive(Resource)]
 pub struct SystemTheme {

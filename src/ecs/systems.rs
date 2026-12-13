@@ -31,8 +31,8 @@ use crate::ecs::params::{ActiveDisplay, FrameActivity, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, BruteforceWindows, FlashMessage, FocusedMarker, Initializing,
     LowPowerMode, MissionControlActive, ParkedTabMarker, Position, ReadDisplayProperties,
-    RestoreWindowState, Scrolling, SendMessageTrigger, SpawnCommandsExt, SystemTheme, Unmanaged,
-    WidthRatio, WindowProperties,
+    RestoreWindowState, Scrolling, SecureInputState, SendMessageTrigger, SpawnCommandsExt,
+    SystemTheme, Unmanaged, WidthRatio, WindowProperties,
 };
 use crate::events::{Event, InputEvent, OverviewEvent};
 use crate::manager::{
@@ -1976,6 +1976,61 @@ pub(crate) fn update_low_power_state(low_power_mode: Option<ResMut<LowPowerMode>
     state.0 = process_info.isLowPowerModeEnabled();
 }
 
+/// Polls macOS Secure Event Input on a low-frequency timer and surfaces a flash
+/// notice on transitions so the user knows why `CGEventTap` hotkeys paused.
+pub(crate) fn poll_secure_input(
+    platform: Option<NonSend<Pin<Box<PlatformCallbacks>>>>,
+    mut state: ResMut<SecureInputState>,
+    mut commands: Commands,
+) {
+    if platform.is_none() {
+        return;
+    }
+    let active = crate::platform::secure_input::enabled();
+    if let Some(notice) =
+        apply_secure_input_transition(&mut state, active, crate::platform::secure_input::holder)
+    {
+        commands.flash_message(notice, 4.0);
+    }
+}
+
+/// Applies a Secure Event Input state transition, invoking `lookup_holder` only
+/// when transitioning into the active state. Returns a user-facing notice when
+/// Secure Event Input turns on.
+pub(crate) fn apply_secure_input_transition(
+    state: &mut SecureInputState,
+    active: bool,
+    lookup_holder: impl FnOnce() -> Option<crate::platform::secure_input::Holder>,
+) -> Option<String> {
+    if active == state.active {
+        return None;
+    }
+    state.active = active;
+    if active {
+        let holder = lookup_holder();
+        state.holder_pid = holder.as_ref().map(|h| h.pid);
+        state.holder_name = holder.as_ref().and_then(|h| h.name.clone());
+        let label = state
+            .holder_name
+            .as_deref()
+            .map_or_else(|| "another app".to_owned(), ToOwned::to_owned);
+        warn!(
+            holder_pid = ?state.holder_pid,
+            holder_name = ?state.holder_name,
+            "Secure Event Input active; keyboard shortcuts paused by macOS"
+        );
+        Some(format!("Secure Input held by {label} (shortcuts paused)"))
+    } else {
+        info!(
+            previous_holder = ?state.holder_name,
+            "Secure Event Input cleared; keyboard shortcuts resumed"
+        );
+        state.holder_pid = None;
+        state.holder_name = None;
+        None
+    }
+}
+
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(crate) fn window_creation_event(mut messages: MessageReader<Event>, mut commands: Commands) {
     for event in messages.read() {
@@ -2735,5 +2790,63 @@ mod parked_escape_tests {
         assert!(!parked_window_escaped(false, target, up));
         assert!(parked_window_escaped(true, target, down));
         assert!(!parked_window_escaped(false, target, down));
+    }
+
+    #[test]
+    fn secure_input_transition_queries_holder_only_on_activation_and_clears_on_release() {
+        use super::apply_secure_input_transition;
+        use crate::ecs::SecureInputState;
+        use crate::platform::secure_input::Holder;
+
+        let mut state = SecureInputState::default();
+        let mut lookups = 0;
+
+        assert_eq!(
+            apply_secure_input_transition(&mut state, false, || {
+                lookups += 1;
+                None
+            }),
+            None
+        );
+        assert_eq!(lookups, 0);
+
+        let notice = apply_secure_input_transition(&mut state, true, || {
+            lookups += 1;
+            Some(Holder {
+                pid: 4242,
+                name: Some("1Password".to_owned()),
+            })
+        });
+        assert_eq!(lookups, 1);
+        assert!(state.active);
+        assert_eq!(state.holder_pid, Some(4242));
+        assert_eq!(state.holder_name.as_deref(), Some("1Password"));
+        assert_eq!(
+            notice.as_deref(),
+            Some("Secure Input held by 1Password (shortcuts paused)")
+        );
+
+        // Steady active state must not re-query IOKit or re-flash.
+        assert_eq!(
+            apply_secure_input_transition(&mut state, true, || {
+                lookups += 1;
+                None
+            }),
+            None
+        );
+        assert_eq!(lookups, 1);
+
+        // Clearing resets holder metadata without flashing.
+        assert_eq!(
+            apply_secure_input_transition(&mut state, false, || {
+                lookups += 1;
+                None
+            }),
+            None
+        );
+        assert_eq!(lookups, 1);
+        assert!(!state.active);
+        assert_eq!(state.holder_pid, None);
+        assert_eq!(state.holder_name, None);
     }
 }
