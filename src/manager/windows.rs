@@ -1,9 +1,9 @@
 use accessibility_sys::{
     AXUIElementCreateApplication, AXUIElementRef, AXValueCreate, AXValueGetValue,
     kAXErrorAttributeUnsupported, kAXErrorInvalidUIElement, kAXErrorNoValue, kAXErrorSuccess,
-    kAXFloatingWindowSubrole, kAXPositionAttribute, kAXRaiseAction, kAXRoleAttribute,
-    kAXSizeAttribute, kAXStandardWindowSubrole, kAXUnknownRole, kAXUnknownSubrole,
-    kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowRole,
+    kAXFloatingWindowSubrole, kAXFrontmostAttribute, kAXMainAttribute, kAXPositionAttribute,
+    kAXRaiseAction, kAXRoleAttribute, kAXSizeAttribute, kAXStandardWindowSubrole, kAXUnknownRole,
+    kAXUnknownSubrole, kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowRole,
 };
 use bevy::ecs::component::Component;
 use bevy::math::IRect;
@@ -14,6 +14,7 @@ use objc2_core_foundation::{
     CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
     kCFBooleanFalse, kCFBooleanTrue,
 };
+use objc2_core_graphics::CGError;
 use std::collections::{HashMap, VecDeque};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -713,6 +714,75 @@ pub fn try_ax_window_id(element_ref: AXUIElementRef) -> Option<WinID> {
 
 // const CPS_ALL_WINDOWS: u32 = 0x100;
 const CPS_USER_GENERATED: u32 = 0x200;
+
+/// Declared `CGSEventRecord` byte length written at offset `0x04`.
+const EVENT_RECORD_LENGTH: u32 = 0xf8;
+
+/// Allocated record size passed to `SLPSPostEventRecordTo`. `WindowServer`'s
+/// `CGSEncodeEventRecord` reads trailing bytes past `0xf8` on macOS 14+, so
+/// `0xf8..0x100` stays allocated and zeroed.
+const EVENT_BUFFER_SIZE: usize = 0x100;
+
+/// Event types written at offset `0x08` (`kCGEventLeftMouseDown` / `Up`).
+const KEY_WINDOW_EVENT_DOWN: u32 = 0x01;
+const KEY_WINDOW_EVENT_UP: u32 = 0x02;
+
+/// Finite coordinate outside any display, hot corner, or window chrome written
+/// into both global (`0x10`) and window-relative (`0x20`) `CGPoint` fields so
+/// clients neither click `(0, 0)` nor choke on `0xff` (`NaN`) bytes on macOS 14+.
+const OFF_CONTENT_COORDINATE: f64 = 300_000.0;
+
+/// Verified macOS major versions for the private `CGSEventRecord` byte layout.
+const MIN_TESTED_MACOS_MAJOR: u32 = 13;
+const MAX_TESTED_MACOS_MAJOR: u32 = 27;
+
+const fn is_tested_macos_major(major: u32) -> bool {
+    major >= MIN_TESTED_MACOS_MAJOR && major <= MAX_TESTED_MACOS_MAJOR
+}
+
+/// 8-byte-aligned `CGSEventRecord` storage so `SkyLight`'s `SLSEventRecord` and
+/// `CGPoint` field reads never see an unaligned buffer.
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct KeyWindowRecord([u8; EVENT_BUFFER_SIZE]);
+
+fn make_key_window_record(window_id: WinID, event_type: u32) -> KeyWindowRecord {
+    let mut bytes = [0u8; EVENT_BUFFER_SIZE];
+    let coord = OFF_CONTENT_COORDINATE.to_ne_bytes();
+    bytes[0x04..0x08].copy_from_slice(&EVENT_RECORD_LENGTH.to_ne_bytes());
+    bytes[0x08..0x0c].copy_from_slice(&event_type.to_ne_bytes());
+    bytes[0x10..0x18].copy_from_slice(&coord);
+    bytes[0x18..0x20].copy_from_slice(&coord);
+    bytes[0x20..0x28].copy_from_slice(&coord);
+    bytes[0x28..0x30].copy_from_slice(&coord);
+    bytes[0x3a] = 0x10;
+    bytes[0x3c..0x40].copy_from_slice(&window_id.to_ne_bytes());
+    KeyWindowRecord(bytes)
+}
+
+fn make_focus_switch_record(window_id: WinID, activate: bool) -> KeyWindowRecord {
+    let mut bytes = [0u8; EVENT_BUFFER_SIZE];
+    bytes[0x04..0x08].copy_from_slice(&EVENT_RECORD_LENGTH.to_ne_bytes());
+    bytes[0x08] = 0x0d;
+    bytes[0x8a] = if activate { 0x01 } else { 0x02 };
+    bytes[0x3c..0x40].copy_from_slice(&window_id.to_ne_bytes());
+    KeyWindowRecord(bytes)
+}
+
+/// Posts the synthetic press (`0x01`) and, only when that press succeeds, the
+/// matching release (`0x02`) so neither an orphan release nor an unmatched
+/// press is left behind.
+fn post_key_window_pair(
+    window_id: WinID,
+    mut post: impl FnMut(&KeyWindowRecord) -> CGError,
+) -> bool {
+    let down = make_key_window_record(window_id, KEY_WINDOW_EVENT_DOWN);
+    if post(&down) != CGError::Success {
+        return false;
+    }
+    let up = make_key_window_record(window_id, KEY_WINDOW_EVENT_UP);
+    post(&up) == CGError::Success
+}
 // const CPS_NO_WINDOWS: u32 = 0x400;
 
 #[derive(Debug)]
@@ -999,29 +1069,48 @@ impl WindowOS {
 
     /// Makes the window the key window for its application by sending synthesized events.
     ///
-    /// # Arguments
-    ///
-    /// * `psn` - The process serial number of the application.
-    fn make_key_window(&self, psn: &ProcessSerialNumber) {
-        // Reason: On macOS 14 (Sonoma), CGSEncodeEventRecord serializes the raw event
-        // buffer via NSKeyedArchiver, misinterpreting 0xFF fill as an ObjC class pointer,
-        // causing SIGABRT. See https://github.com/karinushka/paneru/issues/123
-        if macos_major_version() == 14 {
-            debug!("make_key_window: skipped on macOS 14 (Sonoma) to prevent crash");
-            return;
+    /// Falls back to Accessibility (`kAXMainAttribute` / `kAXFrontmostAttribute`)
+    /// when running on an untested macOS major version or when `SkyLight` rejects
+    /// the synthetic event pair.
+    fn make_key_window(&self, psn: &ProcessSerialNumber) -> bool {
+        let major = macos_major_version();
+        if !is_tested_macos_major(major) {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            WARNED.get_or_init(|| {
+                warn!(
+                    "disabling SkyLight key-window event record on untested macOS {major}; \
+                     falling back to AXFrontmost"
+                );
+            });
+            return false;
         }
-        let window_id = self.id();
-        let mut event_bytes = [0u8; 0xf8];
-        event_bytes[0x04] = 0xf8;
-        event_bytes[0x3a] = 0x10;
-        event_bytes[0x3c..0x40].copy_from_slice(&window_id.to_ne_bytes());
-        event_bytes[0x20..0x30].fill(0xff);
+        post_key_window_pair(self.id(), |record| unsafe {
+            SLPSPostEventRecordTo(psn, record.0.as_ptr().cast())
+        })
+    }
 
-        event_bytes[0x08] = 0x01;
-        unsafe { SLPSPostEventRecordTo(psn, event_bytes.as_ptr().cast()) };
-
-        event_bytes[0x08] = 0x02;
-        unsafe { SLPSPostEventRecordTo(psn, event_bytes.as_ptr().cast()) };
+    fn fallback_ax_focus(&self) {
+        if let Some(true_ref) = unsafe { kCFBooleanTrue } {
+            unsafe {
+                AXUIElementSetAttributeValue(
+                    self.ax_element.as_ptr(),
+                    CFString::from_static_str(kAXMainAttribute).as_ref(),
+                    true_ref.as_ref(),
+                );
+            }
+            if let Ok(pid) = self.pid()
+                && let Ok(app) =
+                    AXUIWrapper::from_retained(unsafe { AXUIElementCreateApplication(pid) })
+            {
+                unsafe {
+                    AXUIElementSetAttributeValue(
+                        app.as_ptr(),
+                        CFString::from_static_str(kAXFrontmostAttribute).as_ref(),
+                        true_ref.as_ref(),
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1303,32 +1392,27 @@ impl WindowApi for WindowOS {
     ) {
         let window_id = self.id();
         debug!("{window_id}");
-        if focused_psn == psn {
-            let mut event_bytes = [0u8; 0xf8];
-            event_bytes[0x04] = 0xf8;
-            event_bytes[0x08] = 0x0d;
-
-            event_bytes[0x8a] = 0x02;
-            event_bytes[0x3c..0x40].copy_from_slice(&currently_focused.id().to_ne_bytes());
+        if focused_psn == psn && is_tested_macos_major(macos_major_version()) {
+            let deactivate = make_focus_switch_record(currently_focused.id(), false);
             unsafe {
-                SLPSPostEventRecordTo(&focused_psn, event_bytes.as_ptr().cast());
+                SLPSPostEventRecordTo(&focused_psn, deactivate.0.as_ptr().cast());
             }
 
             // Artificially delay the activation. This is necessary because some
             // applications appear to be confused if both of the events appear instantaneously.
             thread::sleep(Duration::from_millis(20));
 
-            event_bytes[0x8a] = 0x01;
-            event_bytes[0x3c..0x40].copy_from_slice(&window_id.to_ne_bytes());
+            let activate = make_focus_switch_record(window_id, true);
             unsafe {
-                SLPSPostEventRecordTo(&psn, event_bytes.as_ptr().cast());
+                SLPSPostEventRecordTo(&psn, activate.0.as_ptr().cast());
             }
         }
 
-        unsafe {
-            _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED);
+        let front_status =
+            unsafe { _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED) };
+        if front_status != CGError::Success || !self.make_key_window(&psn) {
+            self.fallback_ax_focus();
         }
-        self.make_key_window(&psn);
     }
 
     /// Focuses the window and raises it to the front.
@@ -1340,10 +1424,11 @@ impl WindowApi for WindowOS {
     #[instrument(level = Level::DEBUG)]
     fn focus_with_raise(&self, psn: ProcessSerialNumber) {
         let window_id = self.id();
-        unsafe {
-            _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED);
+        let front_status =
+            unsafe { _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED) };
+        if front_status != CGError::Success || !self.make_key_window(&psn) {
+            self.fallback_ax_focus();
         }
-        self.make_key_window(&psn);
         AX_RAISE_WORKER.enqueue_focus(self.ax_element.clone());
     }
 
@@ -2124,5 +2209,77 @@ mod tests {
         assert_eq!(drained[0], 999);
         assert_eq!(drained[1], 5);
         assert_eq!(*drained.last().unwrap(), MAX_ORDERED_RAISES + 4);
+    }
+
+    #[test]
+    fn key_window_record_is_aligned_padded_and_uses_finite_offscreen_coordinates() {
+        assert_eq!(std::mem::align_of::<KeyWindowRecord>(), 8);
+        assert_eq!(std::mem::size_of::<KeyWindowRecord>(), EVENT_BUFFER_SIZE);
+
+        let record = make_key_window_record(0x1234_5678, KEY_WINDOW_EVENT_DOWN);
+        assert_eq!(
+            u32::from_ne_bytes(record.0[0x04..0x08].try_into().unwrap()),
+            EVENT_RECORD_LENGTH
+        );
+        assert_eq!(
+            u32::from_ne_bytes(record.0[0x08..0x0c].try_into().unwrap()),
+            KEY_WINDOW_EVENT_DOWN
+        );
+        assert_eq!(record.0[0x3a], 0x10);
+        assert_eq!(
+            u32::from_ne_bytes(record.0[0x3c..0x40].try_into().unwrap()),
+            0x1234_5678
+        );
+        for offset in [0x10, 0x18, 0x20, 0x28] {
+            let value = f64::from_ne_bytes(record.0[offset..offset + 8].try_into().unwrap());
+            assert!(value.is_finite());
+            assert!((value - OFF_CONTENT_COORDINATE).abs() < f64::EPSILON);
+        }
+        assert!(record.0[0xf8..0x100].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn focus_switch_record_encodes_activation_direction_and_padding() {
+        let deactivate = make_focus_switch_record(42, false);
+        assert_eq!(deactivate.0[0x08], 0x0d);
+        assert_eq!(deactivate.0[0x8a], 0x02);
+        assert_eq!(
+            u32::from_ne_bytes(deactivate.0[0x3c..0x40].try_into().unwrap()),
+            42
+        );
+        assert!(deactivate.0[0xf8..0x100].iter().all(|&byte| byte == 0));
+
+        let activate = make_focus_switch_record(99, true);
+        assert_eq!(activate.0[0x8a], 0x01);
+        assert_eq!(
+            u32::from_ne_bytes(activate.0[0x3c..0x40].try_into().unwrap()),
+            99
+        );
+    }
+
+    #[test]
+    fn post_key_window_pair_skips_release_when_press_fails() {
+        let mut seen = Vec::new();
+        assert!(!post_key_window_pair(7, |record| {
+            seen.push(u32::from_ne_bytes(record.0[0x08..0x0c].try_into().unwrap()));
+            CGError::Failure
+        }));
+        assert_eq!(seen, vec![KEY_WINDOW_EVENT_DOWN]);
+
+        let mut pair = Vec::new();
+        assert!(post_key_window_pair(7, |record| {
+            pair.push(u32::from_ne_bytes(record.0[0x08..0x0c].try_into().unwrap()));
+            CGError::Success
+        }));
+        assert_eq!(pair, vec![KEY_WINDOW_EVENT_DOWN, KEY_WINDOW_EVENT_UP]);
+    }
+
+    #[test]
+    fn tested_macos_range_includes_sonoma_and_bounds_future_releases() {
+        assert!(!is_tested_macos_major(12));
+        assert!(is_tested_macos_major(13));
+        assert!(is_tested_macos_major(14));
+        assert!(is_tested_macos_major(27));
+        assert!(!is_tested_macos_major(28));
     }
 }
