@@ -46,8 +46,8 @@ use skylight::{
 };
 pub use windows::{Window, WindowApi, WindowOS, WindowPadding, ax_window_id, try_ax_window_id};
 pub(crate) use windows::{
-    enhanced_ui_restore_pending, forget_enhanced_ui_state, next_enhanced_ui_restore_timeout_ms,
-    restore_deferred_enhanced_ui,
+    enhanced_ui_restore_pending, flush_position_presenter, forget_enhanced_ui_state,
+    next_enhanced_ui_restore_timeout_ms, restore_deferred_enhanced_ui,
 };
 
 #[cfg(test)]
@@ -57,6 +57,7 @@ pub use windows::MockWindowApi;
 
 pub(crate) mod app;
 mod display;
+pub(crate) mod presenter;
 mod process;
 mod skylight;
 pub mod spaces;

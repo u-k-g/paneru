@@ -32,6 +32,7 @@ use super::skylight::{
 };
 use crate::config::Config;
 use crate::errors::{Error, Result};
+use crate::manager::presenter::PositionPresenter;
 use crate::manager::{Origin, Size, irect_from};
 use crate::platform::{OSStatus, Pid, ProcessSerialNumber, WinID, macos_major_version};
 use crate::util::{AXUIAttributes, AXUIWrapper, MacResult};
@@ -43,6 +44,77 @@ static ENHANCED_UI_STATES: LazyLock<Mutex<HashMap<Pid, Arc<Mutex<EnhancedUiState
 /// Dedicated background worker for `kAXRaiseAction` IPCs so raising windows
 /// never blocks the main thread or `CGEventTap` behind a slow target app.
 static AX_RAISE_WORKER: LazyLock<AxRaiseWorker> = LazyLock::new(AxRaiseWorker::spawn);
+
+struct PositionWriteTask {
+    element: CFRetained<AXUIWrapper>,
+    pid: Pid,
+    point: CGPoint,
+    skip_enhanced_ui: bool,
+    enhanced_ui_state: Arc<Mutex<EnhancedUiState>>,
+}
+
+type PositionSink = fn(WinID, PositionWriteTask);
+
+/// Per-application latest-wins worker lanes for interactive motion writes
+/// (`Scrolling` and `RepositionMarker` animations).
+static AX_POSITION_PRESENTER: LazyLock<PositionPresenter<PositionWriteTask, fn() -> PositionSink>> =
+    LazyLock::new(|| PositionPresenter::new(|| execute_position_write as PositionSink));
+
+fn execute_position_write(window_id: WinID, task: PositionWriteTask) {
+    let _guard = if task.skip_enhanced_ui {
+        None
+    } else {
+        AXUIWrapper::from_retained(unsafe { AXUIElementCreateApplication(task.pid) })
+            .ok()
+            .and_then(|app_element| {
+                let pid = task.pid;
+                acquire_enhanced_ui(
+                    task.enhanced_ui_state,
+                    pid,
+                    || read_enhanced_ui(&app_element),
+                    || set_enhanced_ui(&app_element, false, pid, window_id),
+                    || {
+                        let restore_element = app_element.clone();
+                        Box::new(move || set_enhanced_ui(&restore_element, true, pid, window_id))
+                    },
+                )
+                .ok()
+                .and_then(|(_, guard)| guard)
+            })
+    };
+
+    let mut point = task.point;
+    let position_ref = unsafe {
+        AXValueCreate(
+            kAXValueTypeCGPoint,
+            NonNull::from(&mut point).as_ptr().cast(),
+        )
+    };
+    if let Ok(position) = AXUIWrapper::from_retained(position_ref) {
+        unsafe {
+            AXUIElementSetAttributeValue(
+                task.element.as_ptr(),
+                CFString::from_static_str(kAXPositionAttribute).as_ref(),
+                position.as_ref(),
+            )
+        };
+    }
+}
+
+/// Waits briefly for all in-flight motion presenter lanes to drain (used before
+/// shutdown restoration so late animation frames cannot race exit cleanup).
+pub(crate) fn flush_position_presenter() {
+    AX_POSITION_PRESENTER.flush(Duration::from_millis(250));
+    let stats = AX_POSITION_PRESENTER.stats();
+    if stats.submitted > 0 {
+        debug!(
+            submitted = stats.submitted,
+            coalesced = stats.coalesced,
+            written = stats.written,
+            "AX position presenter flushed"
+        );
+    }
+}
 
 /// Maximum number of pending ordered raises (`raise_without_focus`) retained
 /// if a target application hangs while the user switches workspaces repeatedly.
@@ -651,6 +723,12 @@ pub trait WindowApi: Send + Sync {
     /// resizable without poisoning the cache.
     fn is_resizable(&self) -> bool;
     fn reposition(&mut self, origin: Origin);
+    /// Non-blocking motion-time reposition used during active scrolling and
+    /// strip animations. Submits to a per-app latest-wins presenter lane on
+    /// macOS so slow apps never stall other windows or `CADisplayLink`.
+    fn reposition_motion(&mut self, origin: Origin) {
+        self.reposition(origin);
+    }
     fn resize(&mut self, size: Size);
     fn update_frame(&mut self) -> Result<IRect>;
     fn focus_without_raise(
@@ -1258,6 +1336,39 @@ impl WindowApi for WindowOS {
         }
         let _enhanced_ui = self.disable_enhanced_ui();
         self.set_ax_position(origin);
+    }
+
+    fn reposition_motion(&mut self, origin: Origin) {
+        if self.frame.min == origin {
+            trace!("already in position.");
+            return;
+        }
+        let Ok(pid) = self.pid() else {
+            self.reposition(origin);
+            return;
+        };
+        let state = self
+            .enhanced_ui_state
+            .get_or_init(|| enhanced_ui_state(pid))
+            .clone();
+        let point = CGPoint::new(
+            f64::from(origin.x + self.horizontal_padding),
+            f64::from(origin.y + self.vertical_padding),
+        );
+        let task = PositionWriteTask {
+            element: self.ax_element.clone(),
+            pid,
+            point,
+            skip_enhanced_ui: self.enhanced_ui_absent.load(Ordering::Relaxed),
+            enhanced_ui_state: state,
+        };
+        if AX_POSITION_PRESENTER.submit(pid, self.id, task) {
+            let size = self.frame.size();
+            self.frame.min = origin;
+            self.frame.max = origin + size;
+        } else {
+            self.reposition(origin);
+        }
     }
 
     #[instrument(level = Level::TRACE)]

@@ -1637,6 +1637,7 @@ pub(super) fn update_tab_indicators(
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_position(
     drag: Res<crate::ecs::drag::WindowDrag>,
+    activity: FrameActivity,
     displays: Query<&Display>,
     mut parked_journal: Option<ResMut<crate::ecs::parking::ParkedWindowJournal>>,
     mut moved_windows: Populated<(Entity, &mut Window, &Position), Changed<Position>>,
@@ -1659,19 +1660,30 @@ pub(super) fn commit_window_position(
         }
     }
 
-    // `par_iter_mut` runs on `ComputeTaskPool` worker threads, which have no
-    // `CFRunLoop` of their own to drain thread-local autorelease pools.
-    // Force 1 window per task: each `reposition` is an I/O-bound cross-process
-    // AX IPC call (0.5-50 ms), so Bevy's default coarse batching would serialize
-    // fast apps behind a slow app in the same batch.
-    moved_windows
-        .par_iter_mut()
-        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
-        .for_each(|(entity, mut window, position)| {
+    if activity.has_layout_motion() {
+        // During active trackpad scrolling or strip animations, submit to the
+        // non-blocking per-app latest-wins presenter so a single sluggish app
+        // cannot stall `CADisplayLink` frames for other windows.
+        for (entity, mut window, position) in &mut moved_windows {
             if !drag.holds(entity) {
-                objc2::rc::autoreleasepool(|_| window.reposition(position.0));
+                window.reposition_motion(position.0);
             }
-        });
+        }
+    } else {
+        // `par_iter_mut` runs on `ComputeTaskPool` worker threads, which have no
+        // `CFRunLoop` of their own to drain thread-local autorelease pools.
+        // Force 1 window per task: each `reposition` is an I/O-bound cross-process
+        // AX IPC call (0.5-50 ms), so Bevy's default coarse batching would serialize
+        // fast apps behind a slow app in the same batch.
+        moved_windows
+            .par_iter_mut()
+            .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
+            .for_each(|(entity, mut window, position)| {
+                if !drag.holds(entity) {
+                    objc2::rc::autoreleasepool(|_| window.reposition(position.0));
+                }
+            });
+    }
 
     if let Some(journal) = parked_journal.as_deref_mut()
         && !display_bounds.is_empty()
@@ -1877,6 +1889,7 @@ pub(crate) fn cleanup_on_exit(
             .map(|(_, w, _)| w.id())
             .collect::<Vec<_>>();
         info!("exit cleanup: restoring {} window(s)", ids.len());
+        crate::manager::flush_position_presenter();
         window_manager.dim_windows(&ids, 0.0);
 
         if let Some(ref mut overlay_mgr) = overlay_mgr {

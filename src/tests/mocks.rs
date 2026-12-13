@@ -607,26 +607,31 @@ impl MockState {
             }
         });
 
-        let s_move = self.clone();
-        mw.expect_reposition().returning(move |origin| {
-            let mut inner = s_move.inner.force_write();
-            if let Some(w) = inner.windows.get_mut(&id) {
-                if w.cached_origin == Some(origin) {
-                    return;
-                }
-                w.reposition_calls += 1;
-                if w.drops_moves > 0 {
-                    w.drops_moves -= 1;
-                    return;
-                }
-                let size = w.frame.size();
-                w.frame.min = origin;
-                w.frame.max = origin + size;
-                if w.cached_origin.is_some() {
-                    w.cached_origin = Some(origin);
+        let apply_move = {
+            let s_move = self.clone();
+            move |origin| {
+                let mut inner = s_move.inner.force_write();
+                if let Some(w) = inner.windows.get_mut(&id) {
+                    if w.cached_origin == Some(origin) {
+                        return;
+                    }
+                    w.reposition_calls += 1;
+                    if w.drops_moves > 0 {
+                        w.drops_moves -= 1;
+                        return;
+                    }
+                    let size = w.frame.size();
+                    w.frame.min = origin;
+                    w.frame.max = origin + size;
+                    if w.cached_origin.is_some() {
+                        w.cached_origin = Some(origin);
+                    }
                 }
             }
-        });
+        };
+        let apply_move_motion = apply_move.clone();
+        mw.expect_reposition().returning(apply_move);
+        mw.expect_reposition_motion().returning(apply_move_motion);
 
         let s = self.clone();
         mw.expect_focus_with_raise().returning(move |_psn| {
